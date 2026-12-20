@@ -161,6 +161,88 @@ fn agent_can_repair_implementation_without_changing_contract() {
     let diagnostic: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
     assert_eq!(diagnostic["status"], "verified");
 }
+
+#[test]
+fn ownership_move_and_shared_borrow_are_verified_and_executed() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let source = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { let owned = move a; let view = borrow owned; return view[i]; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "owned.exe"]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("owned.exe"))
+        .args(["2", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "9");
+}
+
+#[test]
+fn ownership_rejects_invalid_moves_and_expired_borrows() {
+    let prefix =
+        "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { ";
+    for (body, expected) in [
+        (
+            "let b = move a; return a[i]; }",
+            "use of moved or ended binding a",
+        ),
+        (
+            "let b = move a; let c = move a; return b[i]; }",
+            "a is no longer live",
+        ),
+        (
+            "let r = borrow a; let b = move a; return r[i]; }",
+            "cannot move a while shared borrows are active",
+        ),
+        (
+            "let r = borrow a; end r; return r[i]; }",
+            "use of moved or ended binding r",
+        ),
+        (
+            "let r = borrow a; end r; end r; return a[i]; }",
+            "borrow r has ended",
+        ),
+        (
+            "let r = borrow a; let s = borrow r; return s[i]; }",
+            "r is a borrow, not an owner",
+        ),
+        ("end a; return a[i]; }", "a is not a borrow"),
+    ] {
+        let c = Case::new(&format!("{prefix}{body}"));
+        let (ok, out) = c.run(&["ast", "main.zx"]);
+        assert!(!ok, "accepted invalid program: {body}");
+        assert!(out.contains(expected), "{out}");
+        assert!(out.contains("ZRX-OWNERSHIP"), "{out}");
+        let (ok, out) = c.run(&[
+            "build",
+            "main.zx",
+            "--experimental",
+            "--output",
+            "invalid.exe",
+        ]);
+        assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{out}");
+    }
+}
+
+#[test]
+fn ownership_requires_all_shared_borrows_to_end_before_move() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let prefix = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { let r = borrow a; let s = borrow a; end r; ";
+    let invalid = Case::new(&format!("{prefix}let b = move a; return b[i]; }}"));
+    let (ok, out) = invalid.run(&["ast", "main.zx"]);
+    assert!(!ok && out.contains("shared borrows are active"), "{out}");
+    let valid = Case::new(&format!("{prefix}end s; let b = move a; return b[i]; }}"));
+    valid.accept();
+    let (ok, out) = valid.run(&["check", "main.zx"]);
+    assert!(ok, "{out}");
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);

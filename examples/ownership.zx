@@ -1,0 +1,9 @@
+// The contract refers to the entry snapshot of data.
+fn main(index: u32, data: [u32; 3]) -> u32
+requires { index < 3 }
+ensures { result == data[index] }
+{
+    let owned = move data;
+    let view = borrow owned;
+    return view[index];
+}

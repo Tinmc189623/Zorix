@@ -9,10 +9,11 @@ Zorix 是面向 AI Agent 的实验性系统语言。本仓库目前实现一个*
 - 单个入口函数 `main`，返回 `u32`；参数为 `u32` 或长度 1–32 的 `[u32; N]`。
 - 表达式：整数和布尔值、数组读取、`+`、`-`、比较、短路 `&&` / `||`、`if … else`。
 - 入口函数的 `requires` 与 `ensures`；后置条件通过 `result` 引用返回值。
-- 一条 `return`；暂不支持用户定义函数调用、循环、赋值、堆、指针、FFI、并发或 TungstenOS 目标。未知语法被拒绝。
+- 在 `return` 前可移动数组所有权、创建共享借用，以及显式结束借用；详细规则见[所有权模型](docs/OWNERSHIP.md)。
+- 一条 `return`；暂不支持用户定义函数调用、循环、赋值、可变借用、堆、原始指针、FFI、并发或 TungstenOS 目标。未知语法被拒绝。
 - 整数采用 `u32`，加法溢出、减法下溢和数组越界是错误。验证器检查前置条件求值安全、前置条件可满足、函数体安全、后置条件求值安全及后置条件成立。
 
-示例：[数组访问](examples/array_lookup.zx)、[条件分支](examples/saturating_choice.zx)。数组输入按参数声明顺序展开到命令行；例如 `1 7 8 9` 表示索引 1 和数组 `[7, 8, 9]`。
+示例：[数组访问](examples/array_lookup.zx)、[条件分支](examples/saturating_choice.zx)、[所有权与借用](examples/ownership.zx)。数组输入按参数声明顺序展开到命令行；例如 `1 7 8 9` 表示索引 1 和数组 `[7, 8, 9]`。
 
 ## 使用
 
@@ -28,7 +29,7 @@ zorix build examples/array_lookup.zx --baseline lookup.baseline.json --output lo
 
 上述 `zorix` 指 `cargo build` 生成的 `target/debug/zorix`（Windows 为 `target\\debug\\zorix.exe`）。运行生成的 `lookup 1 7 8 9` 应输出 `8`。若使用 Windows，输出文件可命名为 `lookup.exe`。
 
-仓库中的两个示例已附带示范用契约基线，省略 `--baseline` 时会使用 `<源文件>.baseline.json`。本工作区的 Windows Z3 位于 `.tools/python/bin/z3.exe`，Ubuntu WSL 版本位于 `.tools/linux/bin/z3`；这些本机安装的第三方工具不作为项目源码分发。Windows PowerShell 可使用 `$env:ZORIX_Z3 = (Resolve-Path .tools/python/bin/z3.exe).Path`；Linux 可使用 `export ZORIX_Z3="$PWD/.tools/linux/bin/z3"`。
+仓库中的示例已附带示范用契约基线，省略 `--baseline` 时会使用 `<源文件>.baseline.json`。本工作区的 Windows Z3 位于 `.tools/python/bin/z3.exe`，Ubuntu WSL 版本位于 `.tools/linux/bin/z3`；这些本机安装的第三方工具不作为项目源码分发。Windows PowerShell 可使用 `$env:ZORIX_Z3 = (Resolve-Path .tools/python/bin/z3.exe).Path`；Linux 可使用 `export ZORIX_Z3="$PWD/.tools/linux/bin/z3"`。
 
 基线文件包含参数和契约的 SHA-256 摘要。`baseline` 只创建新文件，不覆盖既有文件；接受更改需要调用方显式创建或选择新基线。基线是调用方管理的输入，**不是文件系统权限边界**；应由可信的调用方保管。
 

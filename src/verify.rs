@@ -22,7 +22,7 @@ struct Encoded {
     safe: String,
 }
 
-fn enc(e: &Expr, arrays: &HashMap<String, usize>) -> Result<Encoded, String> {
+fn enc(e: &Expr, arrays: &HashMap<String, (String, usize)>) -> Result<Encoded, String> {
     let safe = |value: String| {
         Ok(Encoded {
             value,
@@ -39,15 +39,16 @@ fn enc(e: &Expr, arrays: &HashMap<String, usize>) -> Result<Encoded, String> {
         }),
         Expr::Index(v, i) => {
             let idx = enc(i, arrays)?;
-            let n = *arrays.get(v).ok_or("unknown array")?;
-            let mut val = format!("v_a_{}_{}_{}", v.len(), v, n - 1);
+            let (origin, n) = arrays.get(v).ok_or("unknown array")?;
+            let n = *n;
+            let mut val = format!("v_a_{}_{}_{}", origin.len(), origin, n - 1);
             for k in (0..n - 1).rev() {
                 val = format!(
                     "(ite (= {} {}) v_a_{}_{}_{} {})",
                     idx.value,
                     k,
-                    v.len(),
-                    v,
+                    origin.len(),
+                    origin,
                     k,
                     val
                 );
@@ -147,7 +148,7 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
         let names = match param.ty {
             Ty::U32 => vec![format!("v_s_{}", param.name)],
             Ty::Array(n) => {
-                arrays.insert(param.name.clone(), n);
+                arrays.insert(param.name.clone(), (param.name.clone(), n));
                 (0..n)
                     .map(|i| format!("v_a_{}_{}_{}", param.name.len(), param.name, i))
                     .collect()
@@ -161,7 +162,8 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
         }
     }
     let pre = enc(&p.pre, &arrays)?;
-    let body = enc(&p.body, &arrays)?;
+    let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
+    let body = enc(&p.body, &ownership.live_arrays)?;
     let post = enc(&p.post, &arrays)?;
     let bind = |s: &str| format!("(let ((v_result {})) {})", body.value, s);
     let obligations = vec![

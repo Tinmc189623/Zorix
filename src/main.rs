@@ -1,4 +1,5 @@
 mod language;
+mod ownership;
 mod verify;
 
 use language::{parse, Program};
@@ -127,7 +128,7 @@ fn run() -> Result<(), String> {
                 },
                 "result applies to source-level contract only",
                 None,
-                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v1", "trusted":["parser and type checker","verification condition generator","SMT solver","Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v1", "ownership_checked":true, "ownership_model":"affine-shared-array-v1", "trusted":["parser, type checker and ownership checker","verification condition generator","SMT solver","Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }
@@ -140,7 +141,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.is_empty() {
-                report("error", &e, None, json!({}));
+                let code = if e.starts_with("ownership:") {
+                    "ZRX-OWNERSHIP"
+                } else {
+                    "ZRX-ERROR"
+                };
+                report("error", &e, None, json!({"code":code}));
             }
             ExitCode::FAILURE
         }

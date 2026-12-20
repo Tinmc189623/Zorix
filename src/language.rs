@@ -22,10 +22,17 @@ pub enum Expr {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 #[derive(Clone, Debug, Serialize)]
+pub enum Statement {
+    Move { from: String, to: String },
+    Borrow { from: String, to: String },
+    End { name: String },
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct Program {
     pub params: Vec<Param>,
     pub pre: Expr,
     pub post: Expr,
+    pub statements: Vec<Statement>,
     pub body: Expr,
 }
 
@@ -62,7 +69,7 @@ fn lex(s: &str) -> Result<Vec<String>, String> {
                 continue;
             }
         }
-        if "(){}[],:;+-<>".contains(c) {
+        if "(){}[],:;+-<>=".contains(c) {
             out.push(c.to_string());
             i += 1;
             continue;
@@ -208,7 +215,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let name = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32",
+                "return", "u32", "let", "move", "borrow", "end",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -238,6 +245,35 @@ pub fn parse(s: &str) -> Result<Program, String> {
     let post = p.expr(0)?;
     p.need("}")?;
     p.need("{")?;
+    let mut statements = Vec::new();
+    while p.peek() == "let" || p.peek() == "end" {
+        if p.eat("end") {
+            let name = p.ident()?;
+            p.need(";")?;
+            statements.push(Statement::End { name });
+        } else {
+            p.need("let")?;
+            let to = p.ident()?;
+            if [
+                "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
+                "return", "u32", "let", "move", "borrow", "end",
+            ]
+            .contains(&to.as_str())
+                || to.starts_with("__")
+            {
+                return Err(format!("reserved identifier {to}"));
+            }
+            p.need("=")?;
+            let op = p.take();
+            let from = p.ident()?;
+            p.need(";")?;
+            statements.push(match op.as_str() {
+                "move" => Statement::Move { from, to },
+                "borrow" => Statement::Borrow { from, to },
+                _ => return Err(format!("expected move or borrow, got {op}")),
+            });
+        }
+    }
     p.need("return")?;
     let body = p.expr(0)?;
     p.need(";")?;
@@ -248,7 +284,13 @@ pub fn parse(s: &str) -> Result<Program, String> {
     if type_of(&pre, &env)? != Ty::Bool {
         return Err("requires must be boolean".into());
     }
-    if type_of(&body, &env)? != Ty::U32 {
+    let ownership = crate::ownership::analyze(&params, &statements)?;
+    let mut body_env = env.clone();
+    for (name, (_, len)) in &ownership.live_arrays {
+        body_env.insert(name.clone(), Ty::Array(*len));
+    }
+    crate::ownership::check_uses(&body, &ownership)?;
+    if type_of(&body, &body_env)? != Ty::U32 {
         return Err("return expression must be u32".into());
     }
     env.insert("result".into(), Ty::U32);
@@ -259,6 +301,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
         params,
         pre,
         post,
+        statements,
         body,
     })
 }
@@ -342,6 +385,17 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
     }
     }
     out.push_str(" if __args.next().is_some() { panic!(\"unexpected input\"); }\n");
-    out.push_str(&format!(" assert!({}, \"precondition failed\");\n let v_result = {};\n assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n", rust_expr(&p.pre),rust_expr(&p.body),rust_expr(&p.post)));
+    out.push_str(&format!(
+        " assert!({}, \"precondition failed\");\n",
+        rust_expr(&p.pre)
+    ));
+    for stmt in &p.statements {
+        match stmt {
+            Statement::Move { from, to } => out.push_str(&format!(" let v_{to} = v_{from};\n")),
+            Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
+            Statement::End { name } => out.push_str(&format!(" let _ = v_{name};\n")),
+        }
+    }
+    out.push_str(&format!(" let v_result = {};\n assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n", rust_expr(&p.body),rust_expr(&p.post)));
     Ok(out)
 }
