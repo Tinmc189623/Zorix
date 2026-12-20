@@ -1,0 +1,182 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct Case {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+impl Case {
+    fn new(source: &str) -> Self {
+        let dir = env::temp_dir().join(format!(
+            "zorix-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("main.zx"), source).unwrap();
+        Self {
+            dir,
+            exe: PathBuf::from(env!("CARGO_BIN_EXE_zorix")),
+        }
+    }
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let output = Command::new(&self.exe)
+            .current_dir(&self.dir)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    }
+    fn accept(&self) {
+        let (ok, out) = self.run(&["baseline", "main.zx"]);
+        assert!(ok, "{out}");
+    }
+}
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+fn solver_available() -> bool {
+    let solver = env::var("ZORIX_Z3").unwrap_or_else(|_| "z3".into());
+    Command::new(solver)
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
+
+#[test]
+fn rejects_invalid_program_and_missing_baseline() {
+    let c = Case::new(GOOD);
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok);
+    assert!(out.contains("baseline unavailable"));
+    fs::write(
+        c.dir.join("main.zx"),
+        GOOD.replace("return a[i]", "return nonexistent"),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["ast", "main.zx"]);
+    assert!(!ok);
+    assert!(out.contains("unknown variable"));
+}
+#[test]
+fn baseline_is_immutable_and_detects_contract_change() {
+    let c = Case::new(GOOD);
+    c.accept();
+    assert!(!c.run(&["baseline", "main.zx"]).0);
+    fs::write(c.dir.join("main.zx"), GOOD.replace("i < 3", "i < 2")).unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok);
+    assert!(out.contains("contract differs"));
+}
+#[test]
+fn verifies_and_executes_array_program() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let c = Case::new(GOOD);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("\"verified\""));
+    let output = Command::new(c.dir.join("program.exe"))
+        .args(["1", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "8");
+    let output = Command::new(c.dir.join("program.exe"))
+        .args(["3", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+#[test]
+fn rejects_counterexample_overflow_and_vacuous_precondition() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    for (source, expected) in [
+        (GOOD.replace("return a[i]", "return a[0]"), "counterexample"),
+        (
+            "fn main(x: u32) -> u32 requires { true } ensures { result >= x } { return x + 1; }"
+                .into(),
+            "body_safety",
+        ),
+        (
+            "fn main(x: u32) -> u32 requires { x < 0 } ensures { true } { return x; }".into(),
+            "unsatisfiable_precondition",
+        ),
+    ] {
+        let c = Case::new(&source);
+        c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(!ok, "{out}");
+        assert!(out.contains(expected), "{out}");
+    }
+}
+#[test]
+fn proves_branch_sensitive_overflow_and_short_circuit() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let c=Case::new("fn main(x: u32, a: [u32; 2]) -> u32 requires { x < 2 && a[x] <= 4294967295 } ensures { result >= a[x] } { return if a[x] < 4294967295 { a[x] + 1 } else { a[x] }; }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(ok, "{out}");
+}
+#[test]
+fn agent_can_repair_implementation_without_changing_contract() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let c = Case::new(&GOOD.replace("return a[i]", "return a[0]"));
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok);
+    let diagnostic: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(diagnostic["status"], "unverified");
+    assert!(diagnostic["details"]["obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["status"] == "counterexample"));
+    fs::write(c.dir.join("main.zx"), GOOD).unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(ok, "{out}");
+    let diagnostic: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(diagnostic["status"], "verified");
+}
+#[test]
+fn experiment_builds_but_marks_unverified() {
+    let c = Case::new(GOOD);
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--output",
+        "experiment.exe",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("experimental_unverified"));
+    assert!(Path::new(&c.dir.join("experiment.exe")).exists());
+    let out = Command::new(c.dir.join("experiment.exe"))
+        .args(["0", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UNVERIFIED"));
+}

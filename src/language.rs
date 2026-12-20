@@ -1,0 +1,347 @@
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub enum Ty {
+    U32,
+    Bool,
+    Array(usize),
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Param {
+    pub name: String,
+    pub ty: Ty,
+}
+#[derive(Clone, Debug, Serialize)]
+pub enum Expr {
+    Num(u32),
+    Bool(bool),
+    Var(String),
+    Index(String, Box<Expr>),
+    Bin(String, Box<Expr>, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Program {
+    pub params: Vec<Param>,
+    pub pre: Expr,
+    pub post: Expr,
+    pub body: Expr,
+}
+
+fn lex(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+            continue;
+        }
+        if i + 1 < chars.len() {
+            let pair: String = chars[i..i + 2].iter().collect();
+            if ["->", "==", "!=", "<=", ">=", "&&", "||"].contains(&pair.as_str()) {
+                out.push(pair);
+                i += 2;
+                continue;
+            }
+        }
+        if "(){}[],:;+-<>".contains(c) {
+            out.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        return Err(format!("unsupported character {c:?} at character {i}"));
+    }
+    Ok(out)
+}
+struct Parser {
+    t: Vec<String>,
+    i: usize,
+}
+impl Parser {
+    fn peek(&self) -> &str {
+        self.t.get(self.i).map(String::as_str).unwrap_or("<eof>")
+    }
+    fn take(&mut self) -> String {
+        let s = self.peek().to_string();
+        if self.i < self.t.len() {
+            self.i += 1;
+        }
+        s
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        if self.peek() == s {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, s: &str) -> Result<(), String> {
+        if self.eat(s) {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected {s}, got {} at token {}",
+                self.peek(),
+                self.i
+            ))
+        }
+    }
+    fn ident(&mut self) -> Result<String, String> {
+        let s = self.take();
+        if s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            Ok(s)
+        } else {
+            Err(format!("expected identifier, got {s}"))
+        }
+    }
+    fn ty(&mut self) -> Result<Ty, String> {
+        if self.eat("u32") {
+            Ok(Ty::U32)
+        } else if self.eat("[") {
+            self.need("u32")?;
+            self.need(";")?;
+            let n = self
+                .take()
+                .parse::<usize>()
+                .map_err(|_| "expected array length")?;
+            if !(1..=32).contains(&n) {
+                return Err("array length must be 1..=32".into());
+            }
+            self.need("]")?;
+            Ok(Ty::Array(n))
+        } else {
+            Err(format!("unsupported parameter type {}", self.peek()))
+        }
+    }
+    fn expr(&mut self, min: u8) -> Result<Expr, String> {
+        let mut lhs = if self.eat("if") {
+            let c = self.expr(0)?;
+            self.need("{")?;
+            let a = self.expr(0)?;
+            self.need("}")?;
+            self.need("else")?;
+            self.need("{")?;
+            let b = self.expr(0)?;
+            self.need("}")?;
+            Expr::If(Box::new(c), Box::new(a), Box::new(b))
+        } else if self.eat("(") {
+            let e = self.expr(0)?;
+            self.need(")")?;
+            e
+        } else if self.eat("true") {
+            Expr::Bool(true)
+        } else if self.eat("false") {
+            Expr::Bool(false)
+        } else if self
+            .peek()
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            Expr::Num(
+                self.take()
+                    .parse::<u32>()
+                    .map_err(|_| "invalid u32 literal")?,
+            )
+        } else {
+            let name = self.ident()?;
+            if self.eat("[") {
+                let index = self.expr(0)?;
+                self.need("]")?;
+                Expr::Index(name, Box::new(index))
+            } else {
+                Expr::Var(name)
+            }
+        };
+        loop {
+            let prec = match self.peek() {
+                "||" => 1,
+                "&&" => 2,
+                "==" | "!=" => 3,
+                "<" | "<=" | ">" | ">=" => 4,
+                "+" | "-" => 5,
+                _ => 0,
+            };
+            if prec == 0 || prec < min {
+                break;
+            }
+            let op = self.take();
+            let rhs = self.expr(prec + 1)?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+}
+
+pub fn parse(s: &str) -> Result<Program, String> {
+    let mut p = Parser { t: lex(s)?, i: 0 };
+    p.need("fn")?;
+    p.need("main")?;
+    p.need("(")?;
+    let mut params = Vec::new();
+    let mut env = HashMap::new();
+    if !p.eat(")") {
+        loop {
+            let name = p.ident()?;
+            if [
+                "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
+                "return", "u32",
+            ]
+            .contains(&name.as_str())
+                || name.starts_with("__")
+            {
+                return Err(format!("reserved identifier {name}"));
+            }
+            p.need(":")?;
+            let ty = p.ty()?;
+            if env.insert(name.clone(), ty.clone()).is_some() {
+                return Err(format!("duplicate parameter {name}"));
+            }
+            params.push(Param { name, ty });
+            if p.eat(")") {
+                break;
+            }
+            p.need(",")?;
+        }
+    }
+    p.need("->")?;
+    p.need("u32")?;
+    p.need("requires")?;
+    p.need("{")?;
+    let pre = p.expr(0)?;
+    p.need("}")?;
+    p.need("ensures")?;
+    p.need("{")?;
+    let post = p.expr(0)?;
+    p.need("}")?;
+    p.need("{")?;
+    p.need("return")?;
+    let body = p.expr(0)?;
+    p.need(";")?;
+    p.need("}")?;
+    if p.peek() != "<eof>" {
+        return Err(format!("unsupported trailing token {}", p.peek()));
+    }
+    if type_of(&pre, &env)? != Ty::Bool {
+        return Err("requires must be boolean".into());
+    }
+    if type_of(&body, &env)? != Ty::U32 {
+        return Err("return expression must be u32".into());
+    }
+    env.insert("result".into(), Ty::U32);
+    if type_of(&post, &env)? != Ty::Bool {
+        return Err("ensures must be boolean".into());
+    }
+    Ok(Program {
+        params,
+        pre,
+        post,
+        body,
+    })
+}
+fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
+    match e {
+        Expr::Num(_) => Ok(Ty::U32),
+        Expr::Bool(_) => Ok(Ty::Bool),
+        Expr::Var(v) => match env.get(v) {
+            Some(Ty::U32) => Ok(Ty::U32),
+            Some(_) => Err(format!("array {v} must be indexed")),
+            None => Err(format!("unknown variable {v}")),
+        },
+        Expr::Index(v, idx) => {
+            if !matches!(env.get(v), Some(Ty::Array(_))) {
+                return Err(format!("{v} is not an array"));
+            }
+            if type_of(idx, env)? != Ty::U32 {
+                return Err("index must be u32".into());
+            }
+            Ok(Ty::U32)
+        }
+        Expr::Bin(op, a, b) => {
+            let ta = type_of(a, env)?;
+            let tb = type_of(b, env)?;
+            match op.as_str() {
+                "+" | "-" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::U32),
+                "<" | "<=" | ">" | ">=" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::Bool),
+                "==" | "!=" if ta == tb && ta != Ty::Array(0) => Ok(Ty::Bool),
+                "&&" | "||" if ta == Ty::Bool && tb == Ty::Bool => Ok(Ty::Bool),
+                _ => Err(format!("invalid operands for {op}")),
+            }
+        }
+        Expr::If(c, a, b) => {
+            let ct = type_of(c, env)?;
+            let at = type_of(a, env)?;
+            let bt = type_of(b, env)?;
+            if ct != Ty::Bool || at != bt {
+                Err("if requires a boolean condition and branches of the same type".into())
+            } else {
+                Ok(at)
+            }
+        }
+    }
+}
+fn rust_expr(e: &Expr) -> String {
+    match e {
+        Expr::Num(n) => format!("{n}u32"),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Var(s) => format!("v_{s}"),
+        Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr(i)),
+        Expr::Bin(op, a, b) => match op.as_str() {
+            "+" => format!(
+                "({}).checked_add({}).expect(\"u32 overflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "-" => format!(
+                "({}).checked_sub({}).expect(\"u32 underflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            _ => format!("({} {} {})", rust_expr(a), op, rust_expr(b)),
+        },
+        Expr::If(c, a, b) => format!(
+            "(if {} {{ {} }} else {{ {} }})",
+            rust_expr(c),
+            rust_expr(a),
+            rust_expr(b)
+        ),
+    }
+}
+pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
+    let mut out = String::from("fn main() {\n let mut __args = std::env::args().skip(1);\n");
+    if !verified {
+        out.push_str(" eprintln!(\"ZORIX EXPERIMENTAL: UNVERIFIED\");\n");
+    }
+    for param in &p.params {
+        match param.ty {
+        Ty::U32 => out.push_str(&format!(" let v_{}: u32 = __args.next().expect(\"missing input\").parse().expect(\"invalid u32\");\n",param.name)),
+        Ty::Array(n) => { out.push_str(&format!(" let mut v_{} = [0u32; {}];\n",param.name,n)); out.push_str(&format!(" for v in &mut v_{} {{ *v = __args.next().expect(\"missing array input\").parse().expect(\"invalid u32\"); }}\n",param.name)); }, Ty::Bool => return Err("bool parameters unsupported".into())
+    }
+    }
+    out.push_str(" if __args.next().is_some() { panic!(\"unexpected input\"); }\n");
+    out.push_str(&format!(" assert!({}, \"precondition failed\");\n let v_result = {};\n assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n", rust_expr(&p.pre),rust_expr(&p.body),rust_expr(&p.post)));
+    Ok(out)
+}

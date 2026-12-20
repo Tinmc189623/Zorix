@@ -1,0 +1,7 @@
+// Arguments: index, then the three array elements.
+fn main(index: u32, data: [u32; 3]) -> u32
+requires { index < 3 }
+ensures { result == data[index] }
+{
+    return data[index];
+}

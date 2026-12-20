@@ -1,0 +1,6 @@
+fn main(x: u32) -> u32
+requires { true }
+ensures { result >= x }
+{
+    return if x < 4294967295 { x + 1 } else { x };
+}

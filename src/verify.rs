@@ -1,0 +1,242 @@
+use crate::language::{Expr, Program, Ty};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+#[derive(Serialize)]
+pub struct Outcome {
+    pub verified: bool,
+    pub obligations: Vec<Obligation>,
+}
+#[derive(Serialize)]
+pub struct Obligation {
+    name: String,
+    status: String,
+    counterexample: Option<String>,
+}
+struct Encoded {
+    value: String,
+    safe: String,
+}
+
+fn enc(e: &Expr, arrays: &HashMap<String, usize>) -> Result<Encoded, String> {
+    let safe = |value: String| {
+        Ok(Encoded {
+            value,
+            safe: "true".into(),
+        })
+    };
+    match e {
+        Expr::Num(n) => safe(n.to_string()),
+        Expr::Bool(b) => safe(b.to_string()),
+        Expr::Var(v) => safe(if v == "result" {
+            "v_result".into()
+        } else {
+            format!("v_s_{v}")
+        }),
+        Expr::Index(v, i) => {
+            let idx = enc(i, arrays)?;
+            let n = *arrays.get(v).ok_or("unknown array")?;
+            let mut val = format!("v_a_{}_{}_{}", v.len(), v, n - 1);
+            for k in (0..n - 1).rev() {
+                val = format!(
+                    "(ite (= {} {}) v_a_{}_{}_{} {})",
+                    idx.value,
+                    k,
+                    v.len(),
+                    v,
+                    k,
+                    val
+                );
+            }
+            Ok(Encoded {
+                value: val,
+                safe: format!(
+                    "(and {} (<= 0 {}) (< {} {}))",
+                    idx.safe, idx.value, idx.value, n
+                ),
+            })
+        }
+        Expr::Bin(op, a, b) => {
+            let a = enc(a, arrays)?;
+            let b = enc(b, arrays)?;
+            let value = match op.as_str() {
+                "==" => format!("(= {} {})", a.value, b.value),
+                "!=" => format!("(not (= {} {}))", a.value, b.value),
+                "&&" => format!("(and {} {})", a.value, b.value),
+                "||" => format!("(or {} {})", a.value, b.value),
+                _ => format!("({} {} {})", op, a.value, b.value),
+            };
+            let condition = match op.as_str() {
+                "+" => format!("(<= {} 4294967295)", value),
+                "-" => format!("(<= 0 {})", value),
+                _ => "true".into(),
+            };
+            let b_safe = match op.as_str() {
+                "&&" => format!("(=> {} {})", a.value, b.safe),
+                "||" => format!("(=> (not {}) {})", a.value, b.safe),
+                _ => b.safe,
+            };
+            Ok(Encoded {
+                value,
+                safe: format!("(and {} {} {})", a.safe, b_safe, condition),
+            })
+        }
+        Expr::If(c, a, b) => {
+            let c = enc(c, arrays)?;
+            let a = enc(a, arrays)?;
+            let b = enc(b, arrays)?;
+            Ok(Encoded {
+                value: format!("(ite {} {} {})", c.value, a.value, b.value),
+                safe: format!("(and {} (ite {} {} {}))", c.safe, c.value, a.safe, b.safe),
+            })
+        }
+    }
+}
+trait Solver {
+    fn query(&self, base: &str, assertion: &str, model: bool) -> Result<String, String>;
+}
+
+struct Z3Solver;
+
+impl Solver for Z3Solver {
+    fn query(&self, base: &str, assertion: &str, model: bool) -> Result<String, String> {
+        let solver = std::env::var("ZORIX_Z3").unwrap_or_else(|_| "z3".into());
+        let mut child = Command::new(solver)
+            .args(["-in", "-smt2", "-T:5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start Z3: {e}"))?;
+        let script = format!(
+            "{base}\n(assert {assertion})\n(check-sat)\n{}\n",
+            if model { "(get-model)" } else { "" }
+        );
+        child
+            .stdin
+            .take()
+            .ok_or("solver stdin unavailable")?
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("solver input: {e}"))?;
+        let result = child
+            .wait_with_output()
+            .map_err(|e| format!("solver execution: {e}"))?;
+        let stdout = String::from_utf8(result.stdout).map_err(|e| e.to_string())?;
+        if !result.status.success() {
+            return Err(format!(
+                "solver failed: {} {}",
+                String::from_utf8_lossy(&result.stderr),
+                stdout
+            ));
+        }
+        Ok(stdout)
+    }
+}
+pub fn check(p: &Program) -> Result<Outcome, String> {
+    check_with(p, &Z3Solver)
+}
+
+fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
+    let mut arrays = HashMap::new();
+    let mut base = String::from("(set-logic ALL)\n(set-option :produce-models true)\n");
+    for param in &p.params {
+        let names = match param.ty {
+            Ty::U32 => vec![format!("v_s_{}", param.name)],
+            Ty::Array(n) => {
+                arrays.insert(param.name.clone(), n);
+                (0..n)
+                    .map(|i| format!("v_a_{}_{}_{}", param.name.len(), param.name, i))
+                    .collect()
+            }
+            Ty::Bool => return Err("unsupported parameter type".into()),
+        };
+        for name in names {
+            base.push_str(&format!(
+                "(declare-const {name} Int)\n(assert (and (<= 0 {name}) (<= {name} 4294967295)))\n"
+            ));
+        }
+    }
+    let pre = enc(&p.pre, &arrays)?;
+    let body = enc(&p.body, &arrays)?;
+    let post = enc(&p.post, &arrays)?;
+    let bind = |s: &str| format!("(let ((v_result {})) {})", body.value, s);
+    let obligations = vec![
+        (
+            "precondition_safety",
+            format!("(not {})", pre.safe),
+            "unsat",
+        ),
+        (
+            "precondition_satisfiable",
+            format!("(and {} {})", pre.safe, pre.value),
+            "sat",
+        ),
+        (
+            "body_safety",
+            format!("(and {} {} (not {}))", pre.safe, pre.value, body.safe),
+            "unsat",
+        ),
+        (
+            "postcondition_safety",
+            format!(
+                "(and {} {} {} (not {}))",
+                pre.safe,
+                pre.value,
+                body.safe,
+                bind(&post.safe)
+            ),
+            "unsat",
+        ),
+        (
+            "postcondition",
+            format!(
+                "(and {} {} {} {} (not {}))",
+                pre.safe,
+                pre.value,
+                body.safe,
+                bind(&post.safe),
+                bind(&post.value)
+            ),
+            "unsat",
+        ),
+    ];
+    let mut results = Vec::new();
+    for (name, assertion, expected) in obligations {
+        let output = solver.query(&base, &assertion, false)?;
+        let first = output.lines().next().unwrap_or("").trim();
+        if first != "sat" && first != "unsat" {
+            return Err(format!("solver returned unknown for {name}: {output}"));
+        }
+        let passed = first == expected;
+        let model = if !passed && first == "sat" {
+            solver.query(&base, &assertion, true).ok()
+        } else {
+            None
+        };
+        results.push(Obligation {
+            name: name.into(),
+            status: if passed {
+                "proved".into()
+            } else if first == "sat" {
+                "counterexample".into()
+            } else {
+                "unsatisfiable_precondition".into()
+            },
+            counterexample: model,
+        });
+        if !passed {
+            return Ok(Outcome {
+                verified: false,
+                obligations: results,
+            });
+        }
+    }
+    Ok(Outcome {
+        verified: true,
+        obligations: results,
+    })
+}

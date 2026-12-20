@@ -1,0 +1,8 @@
+/target/
+.tools/
+.uv-cache/
+.git-sha1-backup/
+.git-sha256-stage/
+*.exe
+*.zorix.json
+*.zorix-generated.rs
