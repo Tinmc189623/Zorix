@@ -27,6 +27,7 @@ pub enum Statement {
     Move { from: String, to: String },
     Borrow { from: String, to: String },
     End { name: String },
+    Let { name: String, ty: Ty, value: Expr },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
@@ -226,7 +227,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let name = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "let", "move", "borrow", "end",
+                "return", "u32", "bool", "let", "move", "borrow", "end",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -270,12 +271,28 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let to = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "let", "move", "borrow", "end",
+                "return", "u32", "bool", "let", "move", "borrow", "end",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
             {
                 return Err(format!("reserved identifier {to}"));
+            }
+            if p.eat(":") {
+                let ty = match p.take().as_str() {
+                    "u32" => Ty::U32,
+                    "bool" => Ty::Bool,
+                    _ => return Err("local type must be u32 or bool".into()),
+                };
+                p.need("=")?;
+                let value = p.expr(0)?;
+                p.need(";")?;
+                statements.push(Statement::Let {
+                    name: to,
+                    ty,
+                    value,
+                });
+                continue;
             }
             p.need("=")?;
             let op = p.take();
@@ -300,6 +317,20 @@ pub fn parse(s: &str) -> Result<Program, String> {
     }
     let ownership = crate::ownership::analyze(&params, &statements)?;
     let mut body_env = env.clone();
+    let mut local_index = 0;
+    for statement in &statements {
+        if let Statement::Let { name, ty, value } = statement {
+            let mut local_env = body_env.clone();
+            for (alias, (_, len)) in &ownership.let_arrays[local_index] {
+                local_env.insert(alias.clone(), Ty::Array(*len));
+            }
+            if type_of(value, &local_env)? != *ty {
+                return Err(format!("local {name} has an incompatible initializer"));
+            }
+            body_env.insert(name.clone(), ty.clone());
+            local_index += 1;
+        }
+    }
     for (name, (_, len)) in &ownership.live_arrays {
         body_env.insert(name.clone(), Ty::Array(*len));
     }
@@ -332,6 +363,7 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
         }
         Expr::Var(v) => match env.get(v) {
             Some(Ty::U32) => Ok(Ty::U32),
+            Some(Ty::Bool) => Ok(Ty::Bool),
             Some(_) => Err(format!("array {v} must be indexed")),
             None => Err(format!("unknown variable {v}")),
         },
@@ -431,6 +463,14 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
             Statement::Move { from, to } => out.push_str(&format!(" let v_{to} = v_{from};\n")),
             Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
             Statement::End { name } => out.push_str(&format!(" let _ = v_{name};\n")),
+            Statement::Let { name, ty, value } => {
+                let ty = match ty {
+                    Ty::U32 => "u32",
+                    Ty::Bool => "bool",
+                    Ty::Array(_) => return Err("array locals unsupported".into()),
+                };
+                out.push_str(&format!(" let v_{name}: {ty} = {};\n", rust_expr(value)));
+            }
         }
     }
     out.push_str(&format!(" let v_result = {};\n assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n", rust_expr(&p.body),rust_expr(&p.post)));

@@ -1,0 +1,8 @@
+fn main() -> u32
+requires { true }
+ensures { result == 7 }
+{
+    let x: u32 = 3 + 4;
+    let ok: bool = !(x == 0);
+    return if ok { x } else { 1 / 0 };
+}

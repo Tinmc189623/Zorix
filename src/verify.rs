@@ -1,14 +1,16 @@
-use crate::language::{Expr, Program, Ty};
+use crate::language::{Expr, Program, Statement, Ty};
 use serde::Serialize;
 use std::{
     collections::HashMap,
     io::Write,
     process::{Command, Stdio},
 };
+mod native;
 
 #[derive(Serialize)]
 pub struct Outcome {
     pub verified: bool,
+    pub backend: String,
     pub obligations: Vec<Obligation>,
 }
 #[derive(Serialize)]
@@ -147,8 +149,12 @@ impl Solver for Z3Solver {
         Ok(stdout)
     }
 }
-pub fn check(p: &Program) -> Result<Outcome, String> {
-    check_with(p, &Z3Solver)
+pub fn check(p: &Program, backend: &str) -> Result<Outcome, String> {
+    match backend {
+        "z3" => check_with(p, &Z3Solver),
+        "native" => native::check(p),
+        _ => Err(format!("unknown verifier: {backend}")),
+    }
 }
 
 fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
@@ -173,49 +179,83 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     }
     let pre = enc(&p.pre, &arrays)?;
     let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
+    let mut local_values: Vec<(String, Encoded)> = Vec::new();
+    for statement in &p.statements {
+        if let Statement::Let { name, value, .. } = statement {
+            let encoded = enc(value, &ownership.let_arrays[local_values.len()])?;
+            local_values.push((name.clone(), encoded));
+        }
+    }
+    let scope = |expr: &str, count: usize| {
+        local_values[..count]
+            .iter()
+            .rev()
+            .fold(expr.to_string(), |inner, (name, value)| {
+                format!("(let ((v_s_{name} {})) {inner})", value.value)
+            })
+    };
     let body = enc(&p.body, &ownership.live_arrays)?;
     let post = enc(&p.post, &arrays)?;
     let bind = |s: &str| format!("(let ((v_result {})) {})", body.value, s);
-    let obligations = vec![
+    let mut obligations = vec![
         (
-            "precondition_safety",
+            "precondition_safety".to_string(),
             format!("(not {})", pre.safe),
             "unsat",
         ),
         (
-            "precondition_satisfiable",
+            "precondition_satisfiable".to_string(),
             format!("(and {} {})", pre.safe, pre.value),
             "sat",
         ),
+    ];
+    for (index, (name, value)) in local_values.iter().enumerate() {
+        obligations.push((
+            format!("local_safety:{name}"),
+            format!(
+                "(and {} {} {})",
+                pre.safe,
+                pre.value,
+                scope(&format!("(not {})", value.safe), index)
+            ),
+            "unsat",
+        ));
+    }
+    obligations.extend([
         (
-            "body_safety",
-            format!("(and {} {} (not {}))", pre.safe, pre.value, body.safe),
+            "body_safety".to_string(),
+            format!(
+                "(and {} {} {})",
+                pre.safe,
+                pre.value,
+                scope(&format!("(not {})", body.safe), local_values.len())
+            ),
             "unsat",
         ),
         (
-            "postcondition_safety",
+            "postcondition_safety".to_string(),
             format!(
                 "(and {} {} {} (not {}))",
                 pre.safe,
                 pre.value,
-                body.safe,
-                bind(&post.safe)
+                scope(&body.safe, local_values.len()),
+                scope(&bind(&post.safe), local_values.len())
             ),
             "unsat",
         ),
         (
-            "postcondition",
+            "postcondition".to_string(),
             format!(
                 "(and {} {} {} {} (not {}))",
                 pre.safe,
                 pre.value,
-                body.safe,
-                bind(&post.safe),
-                bind(&post.value)
+                scope(&body.safe, local_values.len()),
+                scope(&bind(&post.safe), local_values.len()),
+                scope(&bind(&post.value), local_values.len())
             ),
             "unsat",
         ),
-    ];
+    ]);
     let mut results = Vec::new();
     for (name, assertion, expected) in obligations {
         let output = solver.query(&base, &assertion, false)?;
@@ -230,7 +270,7 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             None
         };
         results.push(Obligation {
-            name: name.into(),
+            name,
             status: if passed {
                 "proved".into()
             } else if first == "sat" {
@@ -243,12 +283,14 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
         if !passed {
             return Ok(Outcome {
                 verified: false,
+                backend: "z3".into(),
                 obligations: results,
             });
         }
     }
     Ok(Outcome {
         verified: true,
+        backend: "z3".into(),
         obligations: results,
     })
 }

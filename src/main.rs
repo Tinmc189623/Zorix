@@ -27,7 +27,7 @@ fn report(status: &str, message: &str, p: Option<&Program>, extra: serde_json::V
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        return Err("usage: zorix <ast|baseline|check|build> <source.zx> [--baseline path] [--output path] [--experimental]".into());
+        return Err("usage: zorix <ast|baseline|check|build> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental]".into());
     }
     let action = args[1].as_str();
     let source = fs::read_to_string(&args[2]).map_err(|e| format!("cannot read source: {e}"))?;
@@ -75,6 +75,13 @@ fn run() -> Result<(), String> {
         }
         "check" | "build" => {
             let experimental = args.iter().any(|a| a == "--experimental");
+            if args.iter().any(|a| a == "--verifier") && option("--verifier").is_none() {
+                return Err("missing --verifier value".into());
+            }
+            let backend = option("--verifier").unwrap_or_else(|| "z3".into());
+            if !["z3", "native"].contains(&backend.as_str()) {
+                return Err(format!("unknown or missing verifier: {backend}"));
+            }
             let verification = (|| -> Result<verify::Outcome, String> {
                 let data = fs::read_to_string(&baseline)
                     .map_err(|e| format!("baseline unavailable: {e}"))?;
@@ -83,7 +90,7 @@ fn run() -> Result<(), String> {
                 if v["schema"] != "zorix.baseline.v1" || v["contract_sha256"] != digest {
                     return Err("contract differs from accepted baseline".into());
                 }
-                verify::check(&program)
+                verify::check(&program, &backend)
             })();
             let (verified, detail) = match verification {
                 Ok(result) => (result.verified, json!(result)),
@@ -128,7 +135,7 @@ fn run() -> Result<(), String> {
                 },
                 "result applies to source-level contract only",
                 None,
-                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v1", "ownership_checked":true, "ownership_model":"affine-shared-array-v1", "trusted":["parser, type checker and ownership checker","verification condition generator","SMT solver","Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v1", "ownership_checked":true, "ownership_model":"affine-shared-array-v1", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

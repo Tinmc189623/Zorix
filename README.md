@@ -21,6 +21,8 @@ ensures { result == data[index] }
 
 验证器检查数组访问的边界和函数契约；所有权检查器拒绝移动后使用或借用未结束时移动所有者。结果使用 JSON 输出，供 Agent 消费。完整代码见 [示例项目](examples/first-project/README.md)。
 
+开发版还支持不可变 `u32` / `bool` 局部绑定，并提供仅适用于无参数确定性程序的自研验证后端。详见 [架构与自研路线](docs/ARCHITECTURE.md)。
+
 支持的语法、运算符优先级和错误语义见 [语言指南](docs/LANGUAGE.md)。
 
 ![Zorix 演示：由实际命令输出生成的整理图](docs/assets/demo.svg)
@@ -56,6 +58,8 @@ cargo build --locked
 ```
 
 成功时，`check` 输出包含 `"status":"verified"` 的 JSON，程序输出 `9`。示例按顺序接收索引和三个数组元素。已提供示例契约基线；自行编写程序时，可用 `zorix baseline <文件>` 显式创建基线。更多参数和错误示例见 [示例项目](examples/first-project/README.md)。
+
+对于无参数的确定性程序，可以选用不调用 Z3 的受限自研验证器：`zorix check examples/closed.zx --verifier native`。源码编译依然需要 Rust 工具链；带参数的程序暂不受该后端支持。
 
 ## 能力对比
 

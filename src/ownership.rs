@@ -17,10 +17,12 @@ struct Binding {
 pub struct Ownership {
     bindings: HashMap<String, Binding>,
     pub live_arrays: HashMap<String, (String, usize)>,
+    pub let_arrays: Vec<HashMap<String, (String, usize)>>,
 }
 
 pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, String> {
     let mut bindings = HashMap::new();
+    let mut let_arrays = Vec::new();
     let mut names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
     for param in params {
         if let Ty::Array(length) = param.ty {
@@ -37,6 +39,14 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
     }
     for statement in statements {
         match statement {
+            Statement::Let { name, value, .. } => {
+                if names.contains(name) {
+                    return Err(format!("ownership: duplicate binding {name}"));
+                }
+                check_bindings_uses(value, &bindings)?;
+                let_arrays.push(live_arrays(&bindings));
+                names.insert(name.clone());
+            }
             Statement::Move { from, to } | Statement::Borrow { from, to } => {
                 if !names.insert(to.clone()) {
                     return Err(format!("ownership: duplicate binding {to}"));
@@ -83,7 +93,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                             },
                         );
                     }
-                    Statement::End { .. } => unreachable!(),
+                    Statement::End { .. } | Statement::Let { .. } => unreachable!(),
                 }
             }
             Statement::End { name } => {
@@ -109,36 +119,45 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
             }
         }
     }
-    let live_arrays = bindings
-        .iter()
-        .filter(|(_, b)| b.live)
-        .map(|(name, b)| (name.clone(), (b.origin.clone(), b.length)))
-        .collect();
+    let live_arrays = live_arrays(&bindings);
     Ok(Ownership {
         bindings,
         live_arrays,
+        let_arrays,
     })
 }
 
+fn live_arrays(bindings: &HashMap<String, Binding>) -> HashMap<String, (String, usize)> {
+    bindings
+        .iter()
+        .filter(|(_, b)| b.live)
+        .map(|(name, b)| (name.clone(), (b.origin.clone(), b.length)))
+        .collect()
+}
+
 pub fn check_uses(expr: &Expr, ownership: &Ownership) -> Result<(), String> {
+    check_bindings_uses(expr, &ownership.bindings)
+}
+
+fn check_bindings_uses(expr: &Expr, bindings: &HashMap<String, Binding>) -> Result<(), String> {
     match expr {
         Expr::Index(name, index) => {
-            if let Some(binding) = ownership.bindings.get(name) {
+            if let Some(binding) = bindings.get(name) {
                 if !binding.live {
                     return Err(format!("ownership: use of moved or ended binding {name}"));
                 }
             }
-            check_uses(index, ownership)
+            check_bindings_uses(index, bindings)
         }
-        Expr::Not(inner) => check_uses(inner, ownership),
+        Expr::Not(inner) => check_bindings_uses(inner, bindings),
         Expr::Bin(_, left, right) => {
-            check_uses(left, ownership)?;
-            check_uses(right, ownership)
+            check_bindings_uses(left, bindings)?;
+            check_bindings_uses(right, bindings)
         }
         Expr::If(cond, left, right) => {
-            check_uses(cond, ownership)?;
-            check_uses(left, ownership)?;
-            check_uses(right, ownership)
+            check_bindings_uses(cond, bindings)?;
+            check_bindings_uses(left, bindings)?;
+            check_bindings_uses(right, bindings)
         }
         Expr::Num(_) | Expr::Bool(_) | Expr::Var(_) => Ok(()),
     }

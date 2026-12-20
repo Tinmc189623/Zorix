@@ -316,6 +316,96 @@ fn short_circuit_protects_division_and_ownership_checks_unary_operands() {
     let (ok, out) = c.run(&["ast", "main.zx"]);
     assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{out}");
 }
+
+#[test]
+fn scalar_locals_follow_ownership_and_contracts() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 && a[i] < 100 } ensures { result == a[i] + 1 } { let view = borrow a; let value: u32 = view[i]; end view; let owned = move a; let ok: bool = value < 100; return if ok { value + 1 } else { owned[0] }; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "locals.exe"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("local_safety:value"));
+    let output = Command::new(c.dir.join("locals.exe"))
+        .args(["1", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "9");
+}
+
+#[test]
+fn local_initializers_are_checked_even_if_unused() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new("fn main(x: u32) -> u32 requires { true } ensures { result == 0 } { let unused: u32 = 10 / x; return 0; }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("local_safety:unused"), "{out}");
+    for source in [
+        "fn main(a: [u32; 1]) -> u32 requires { true } ensures { true } { let b = move a; let x: u32 = a[0]; return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { let x: bool = 1; return 0; }",
+        "fn main() -> u32 requires { true } ensures { true } { let x: u32 = y; let y: u32 = 1; return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { let x: u32 = 1; let x: bool = true; return 0; }",
+    ] { let c = Case::new(source); assert!(!c.run(&["ast", "main.zx"]).0, "accepted {source}"); }
+}
+
+#[test]
+fn native_verifier_handles_closed_programs_without_z3() {
+    let source = "fn main() -> u32 requires { true } ensures { result == 7 } { let x: u32 = 3 + 4; let good: bool = !(x == 0); return if good { x } else { 1 / 0 }; }";
+    let c = Case::new(source);
+    c.accept();
+    let output = Command::new(&c.exe)
+        .current_dir(&c.dir)
+        .env("ZORIX_Z3", c.dir.join("no-z3"))
+        .args([
+            "build",
+            "main.zx",
+            "--verifier",
+            "native",
+            "--output",
+            "native.exe",
+        ])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{out}");
+    assert!(out.contains("\"backend\":\"native\""));
+    let result = Command::new(c.dir.join("native.exe")).output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "7");
+    let c = Case::new("fn main(x: u32) -> u32 requires { true } ensures { true } { return x; }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx", "--verifier", "native"]);
+    assert!(
+        !ok && out.contains("only programs without parameters"),
+        "{out}"
+    );
+    let (ok, out) = c.run(&[
+        "check",
+        "main.zx",
+        "--verifier",
+        "unknown",
+        "--experimental",
+    ]);
+    assert!(!ok && out.contains("unknown or missing verifier"), "{out}");
+}
+
+#[test]
+fn native_and_z3_agree_on_closed_programs() {
+    assert!(solver_available(), "Z3 required");
+    for (source, expected) in [
+        ("fn main() -> u32 requires { true } ensures { result == 8 } { return 20 / 5 * 2; }", true),
+        ("fn main() -> u32 requires { false } ensures { true } { return 0; }", false),
+        ("fn main() -> u32 requires { true } ensures { true } { let unused: u32 = 1 / 0; return 0; }", false),
+        ("fn main() -> u32 requires { true } ensures { result == 0 } { return 1; }", false),
+        ("fn main() -> u32 requires { true || 1 / 0 == 0 } ensures { result == 1 } { return 1; }", true),
+    ] {
+        let c = Case::new(source); c.accept();
+        let (native, native_out) = c.run(&["check", "main.zx", "--verifier", "native"]);
+        let (z3, z3_out) = c.run(&["check", "main.zx", "--verifier", "z3"]);
+        assert_eq!(native, expected, "{native_out}"); assert_eq!(z3, expected, "{z3_out}");
+    }
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);
