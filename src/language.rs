@@ -18,6 +18,7 @@ pub enum Expr {
     Bool(bool),
     Var(String),
     Index(String, Box<Expr>),
+    Not(Box<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
@@ -69,7 +70,7 @@ fn lex(s: &str) -> Result<Vec<String>, String> {
                 continue;
             }
         }
-        if "(){}[],:;+-<>=".contains(c) {
+        if "(){}[],:;+-<>=*/%!".contains(c) {
             out.push(c.to_string());
             i += 1;
             continue;
@@ -130,10 +131,7 @@ impl Parser {
         } else if self.eat("[") {
             self.need("u32")?;
             self.need(";")?;
-            let n = self
-                .take()
-                .parse::<usize>()
-                .map_err(|_| "expected array length")?;
+            let n = parse_u32_literal(&self.take()).map_err(|_| "expected array length")? as usize;
             if !(1..=32).contains(&n) {
                 return Err("array length must be 1..=32".into());
             }
@@ -144,7 +142,9 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8) -> Result<Expr, String> {
-        let mut lhs = if self.eat("if") {
+        let mut lhs = if self.eat("!") {
+            Expr::Not(Box::new(self.expr(7)?))
+        } else if self.eat("if") {
             let c = self.expr(0)?;
             self.need("{")?;
             let a = self.expr(0)?;
@@ -168,11 +168,7 @@ impl Parser {
             .next()
             .is_some_and(|c| c.is_ascii_digit())
         {
-            Expr::Num(
-                self.take()
-                    .parse::<u32>()
-                    .map_err(|_| "invalid u32 literal")?,
-            )
+            Expr::Num(parse_u32_literal(&self.take())?)
         } else {
             let name = self.ident()?;
             if self.eat("[") {
@@ -190,6 +186,7 @@ impl Parser {
                 "==" | "!=" => 3,
                 "<" | "<=" | ">" | ">=" => 4,
                 "+" | "-" => 5,
+                "*" | "/" | "%" => 6,
                 _ => 0,
             };
             if prec == 0 || prec < min {
@@ -201,6 +198,20 @@ impl Parser {
         }
         Ok(lhs)
     }
+}
+
+fn parse_u32_literal(token: &str) -> Result<u32, String> {
+    if token.starts_with('_')
+        || token.ends_with('_')
+        || token.contains("__")
+        || !token.chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        return Err("invalid u32 literal".into());
+    }
+    token
+        .replace('_', "")
+        .parse::<u32>()
+        .map_err(|_| "invalid u32 literal".into())
 }
 
 pub fn parse(s: &str) -> Result<Program, String> {
@@ -232,6 +243,9 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 break;
             }
             p.need(",")?;
+            if p.eat(")") {
+                break;
+            }
         }
     }
     p.need("->")?;
@@ -309,6 +323,13 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
     match e {
         Expr::Num(_) => Ok(Ty::U32),
         Expr::Bool(_) => Ok(Ty::Bool),
+        Expr::Not(e) => {
+            if type_of(e, env)? == Ty::Bool {
+                Ok(Ty::Bool)
+            } else {
+                Err("! requires a boolean operand".into())
+            }
+        }
         Expr::Var(v) => match env.get(v) {
             Some(Ty::U32) => Ok(Ty::U32),
             Some(_) => Err(format!("array {v} must be indexed")),
@@ -327,7 +348,7 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
             let ta = type_of(a, env)?;
             let tb = type_of(b, env)?;
             match op.as_str() {
-                "+" | "-" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::U32),
+                "+" | "-" | "*" | "/" | "%" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::U32),
                 "<" | "<=" | ">" | ">=" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::Bool),
                 "==" | "!=" if ta == tb && ta != Ty::Array(0) => Ok(Ty::Bool),
                 "&&" | "||" if ta == Ty::Bool && tb == Ty::Bool => Ok(Ty::Bool),
@@ -350,6 +371,7 @@ fn rust_expr(e: &Expr) -> String {
     match e {
         Expr::Num(n) => format!("{n}u32"),
         Expr::Bool(b) => b.to_string(),
+        Expr::Not(inner) => format!("(!{})", rust_expr(inner)),
         Expr::Var(s) => format!("v_{s}"),
         Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr(i)),
         Expr::Bin(op, a, b) => match op.as_str() {
@@ -360,6 +382,21 @@ fn rust_expr(e: &Expr) -> String {
             ),
             "-" => format!(
                 "({}).checked_sub({}).expect(\"u32 underflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "*" => format!(
+                "({}).checked_mul({}).expect(\"u32 overflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "/" => format!(
+                "({}).checked_div({}).expect(\"division by zero\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "%" => format!(
+                "({}).checked_rem({}).expect(\"remainder by zero\")",
                 rust_expr(a),
                 rust_expr(b)
             ),

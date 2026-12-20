@@ -243,6 +243,79 @@ fn ownership_requires_all_shared_borrows_to_end_before_move() {
     let (ok, out) = valid.run(&["check", "main.zx"]);
     assert!(ok, "{out}");
 }
+
+#[test]
+fn arithmetic_operators_respect_precedence_and_execute() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let source = "fn main(x: u32, divisor: u32,) -> u32 requires { x <= 1_000 && !(divisor == 0) } ensures { result == ((x * 2 + 6) / divisor) % 97 } { return (x * 2 + 6) / divisor % 97; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "arithmetic.exe"]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("arithmetic.exe"))
+        .args(["4", "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+
+    let c = Case::new(
+        "fn main() -> u32 requires { true } ensures { result == 8 } { return 20 / 5 * 2; }",
+    );
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn rejects_unsafe_arithmetic_and_invalid_syntax() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    for source in [
+        "fn main(x: u32) -> u32 requires { true } ensures { true } { return x * 2; }",
+        "fn main(x: u32) -> u32 requires { true } ensures { true } { return 9 / x; }",
+        "fn main(x: u32) -> u32 requires { true } ensures { true } { return 9 % x; }",
+    ] {
+        let c = Case::new(source);
+        c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(!ok && out.contains("body_safety"), "{out}");
+    }
+    for source in [
+        "fn main() -> u32 requires { !1 } ensures { true } { return 0; }",
+        "fn main() -> u32 requires { true } ensures { true } { return 1__0; }",
+        "fn main() -> u32 requires { true } ensures { true } { return 4_294_967_296; }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "accepted {source}");
+    }
+}
+
+#[test]
+fn short_circuit_protects_division_and_ownership_checks_unary_operands() {
+    assert!(
+        solver_available(),
+        "Z3 must be installed or ZORIX_Z3 must point to it"
+    );
+    let c = Case::new("fn main(x: u32) -> u32 requires { x == 0 || 10 / x > 0 } ensures { true } { return if x == 0 { 0 } else { 10 / x }; }");
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "guard.exe"]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("guard.exe"))
+        .arg("0")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+    let c = Case::new("fn main(a: [u32; 1]) -> u32 requires { true } ensures { true } { let b = move a; return if !(a[0] == 0) { 1 } else { b[0] }; }");
+    let (ok, out) = c.run(&["ast", "main.zx"]);
+    assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{out}");
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);

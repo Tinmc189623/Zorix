@@ -1,0 +1,6 @@
+fn main(x: u32, divisor: u32,) -> u32
+requires { x <= 1_000 && !(divisor == 0) }
+ensures { result == ((x * 2 + 6) / divisor) % 97 }
+{
+    return (x * 2 + 6) / divisor % 97;
+}

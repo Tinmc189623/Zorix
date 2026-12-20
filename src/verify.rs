@@ -32,6 +32,13 @@ fn enc(e: &Expr, arrays: &HashMap<String, (String, usize)>) -> Result<Encoded, S
     match e {
         Expr::Num(n) => safe(n.to_string()),
         Expr::Bool(b) => safe(b.to_string()),
+        Expr::Not(inner) => {
+            let inner = enc(inner, arrays)?;
+            Ok(Encoded {
+                value: format!("(not {})", inner.value),
+                safe: inner.safe,
+            })
+        }
         Expr::Var(v) => safe(if v == "result" {
             "v_result".into()
         } else {
@@ -69,11 +76,14 @@ fn enc(e: &Expr, arrays: &HashMap<String, (String, usize)>) -> Result<Encoded, S
                 "!=" => format!("(not (= {} {}))", a.value, b.value),
                 "&&" => format!("(and {} {})", a.value, b.value),
                 "||" => format!("(or {} {})", a.value, b.value),
+                "/" => format!("(div {} {})", a.value, b.value),
+                "%" => format!("(mod {} {})", a.value, b.value),
                 _ => format!("({} {} {})", op, a.value, b.value),
             };
             let condition = match op.as_str() {
-                "+" => format!("(<= {} 4294967295)", value),
+                "+" | "*" => format!("(<= {} 4294967295)", value),
                 "-" => format!("(<= 0 {})", value),
+                "/" | "%" => format!("(not (= {} 0))", b.value),
                 _ => "true".into(),
             };
             let b_safe = match op.as_str() {

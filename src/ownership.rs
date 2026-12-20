@@ -130,6 +130,7 @@ pub fn check_uses(expr: &Expr, ownership: &Ownership) -> Result<(), String> {
             }
             check_uses(index, ownership)
         }
+        Expr::Not(inner) => check_uses(inner, ownership),
         Expr::Bin(_, left, right) => {
             check_uses(left, ownership)?;
             check_uses(right, ownership)

@@ -21,6 +21,8 @@ ensures { result == data[index] }
 
 验证器检查数组访问的边界和函数契约；所有权检查器拒绝移动后使用或借用未结束时移动所有者。结果使用 JSON 输出，供 Agent 消费。完整代码见 [示例项目](examples/first-project/README.md)。
 
+支持的语法、运算符优先级和错误语义见 [语言指南](docs/LANGUAGE.md)。
+
 ![Zorix 演示：由实际命令输出生成的整理图](docs/assets/demo.svg)
 
 ## 安装与运行
