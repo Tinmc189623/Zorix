@@ -2,6 +2,8 @@
 
 **Zorix 是一门面向 AI Agent 的实验性系统编程语言：用 Rust 编写编译器，以契约和所有权检查验证程序。**
 
+[项目网站](https://tinmc189623.github.io/Zorix/) · [语言指南](docs/LANGUAGE.md) · [路线图](docs/ROADMAP.md)
+
 [![CI](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml/badge.svg)](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE) [![Status: prototype](https://img.shields.io/badge/status-research%20prototype-orange)](docs/ROADMAP.md)
 
 > **研究原型，不适用于生产。** 当前只支持单个入口函数、`u32`、定长数组和有限的共享借用；验证结果依赖 Z3 和受信任的工具链，不证明编译器或机器码正确。
