@@ -1,58 +1,88 @@
 # Zorix
 
-Zorix 是面向 AI Agent 的实验性系统语言。本仓库目前实现一个**非常小的契约验证原型**：Rust 编写的编译器读取类 Rust 的自创文本语法，调用 Z3 检查函数契约，再通过 Rust 编译器生成本机可执行程序。
+**Zorix 是一门面向 AI Agent 的实验性系统编程语言：用 Rust 编写编译器，以契约和所有权检查验证程序。**
 
-本原型不是 Rattle 的完整替代品，也没有验证编译器或生成的机器码。默认构建只有在指定契约基线一致、全部证明条件成功时才会生成可执行文件。显式实验模式允许未验证的程序，并在构建报告和程序运行时标记 `UNVERIFIED`。
+[![CI](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml/badge.svg)](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE) [![Status: prototype](https://img.shields.io/badge/status-research%20prototype-orange)](docs/ROADMAP.md)
 
-## 当前支持的子集
+> **研究原型，不适用于生产。** 当前只支持单个入口函数、`u32`、定长数组和有限的共享借用；验证结果依赖 Z3 和受信任的工具链，不证明编译器或机器码正确。
 
-- 单个入口函数 `main`，返回 `u32`；参数为 `u32` 或长度 1–32 的 `[u32; N]`。
-- 表达式：整数和布尔值、数组读取、`+`、`-`、比较、短路 `&&` / `||`、`if … else`。
-- 入口函数的 `requires` 与 `ensures`；后置条件通过 `result` 引用返回值。
-- 在 `return` 前可移动数组所有权、创建共享借用，以及显式结束借用；详细规则见[所有权模型](docs/OWNERSHIP.md)。
-- 一条 `return`；暂不支持用户定义函数调用、循环、赋值、可变借用、堆、原始指针、FFI、并发或 TungstenOS 目标。未知语法被拒绝。
-- 整数采用 `u32`，加法溢出、减法下溢和数组越界是错误。验证器检查前置条件求值安全、前置条件可满足、函数体安全、后置条件求值安全及后置条件成立。
+## 一分钟看懂
 
-示例：[数组访问](examples/array_lookup.zx)、[条件分支](examples/saturating_choice.zx)、[所有权与借用](examples/ownership.zx)。数组输入按参数声明顺序展开到命令行；例如 `1 7 8 9` 表示索引 1 和数组 `[7, 8, 9]`。
-
-## 使用
-
-需要 Rust 工具链、系统链接器和 Z3 命令行程序。`ZORIX_Z3` 可指定 Z3 的绝对路径；未设置时从 `PATH` 查找 `z3`。Z3 缺失、出错或返回未知结果时，默认构建失败。项目开发时使用的 Z3 是第三方软件，遵循其自身许可。
-
-```text
-cargo build --locked
-zorix ast examples/array_lookup.zx
-zorix baseline examples/array_lookup.zx --baseline lookup.baseline.json
-zorix check examples/array_lookup.zx --baseline lookup.baseline.json
-zorix build examples/array_lookup.zx --baseline lookup.baseline.json --output lookup
+```rust
+fn main(index: u32, data: [u32; 3]) -> u32
+requires { index < 3 }
+ensures { result == data[index] }
+{
+    let owned = move data;
+    let view = borrow owned;
+    return view[index];
+}
 ```
 
-上述 `zorix` 指 `cargo build` 生成的 `target/debug/zorix`（Windows 为 `target\\debug\\zorix.exe`）。运行生成的 `lookup 1 7 8 9` 应输出 `8`。若使用 Windows，输出文件可命名为 `lookup.exe`。
+验证器检查数组访问的边界和函数契约；所有权检查器拒绝移动后使用或借用未结束时移动所有者。结果使用 JSON 输出，供 Agent 消费。完整代码见 [示例项目](examples/first-project/README.md)。
 
-仓库中的示例已附带示范用契约基线，省略 `--baseline` 时会使用 `<源文件>.baseline.json`。本工作区的 Windows Z3 位于 `.tools/python/bin/z3.exe`，Ubuntu WSL 版本位于 `.tools/linux/bin/z3`；这些本机安装的第三方工具不作为项目源码分发。Windows PowerShell 可使用 `$env:ZORIX_Z3 = (Resolve-Path .tools/python/bin/z3.exe).Path`；Linux 可使用 `export ZORIX_Z3="$PWD/.tools/linux/bin/z3"`。
+![Zorix 演示：由实际命令输出生成的整理图](docs/assets/demo.svg)
 
-基线文件包含参数和契约的 SHA-256 摘要。`baseline` 只创建新文件，不覆盖既有文件；接受更改需要调用方显式创建或选择新基线。基线是调用方管理的输入，**不是文件系统权限边界**；应由可信的调用方保管。
+## 安装与运行
 
-使用 `zorix build ... --experimental --output ...` 可在未证明时生成实验程序。实验构建仍需通过解析和类型检查；运行时检查入口前置条件、结果后置条件、整数溢出及数组越界。
+需要支持 SHA-256 仓库的 Git（本项目使用 Git 2.56 验证）、Rust 工具链、系统链接器、Python 和 Z3。以下命令从源码构建；Z3 是独立的第三方程序。
 
-## 机器接口与验证边界
+**Windows PowerShell**：
 
-命令在标准输出逐行输出 JSON，包含 `schema: zorix.diagnostic.v1`、状态、说明和细节。`ast` 返回结构化语法树；反例由 Z3 原始模型提供，尚不是稳定的字段级反例格式。错误也会以 JSON 报告，失败命令返回非零退出码。
+```powershell
+git clone https://github.com/Tinmc189623/Zorix.git
+cd Zorix
+python -m pip install --target .tools/z3 z3-solver==5.5.0.0
+$env:ZORIX_Z3 = (Resolve-Path .tools/z3/bin/z3.exe).Path
+cargo build --locked
+.\target\debug\zorix.exe check examples\first-project\main.zx
+.\target\debug\zorix.exe build examples\first-project\main.zx --output target\demo.exe
+.\target\demo.exe 2 7 8 9
+```
 
-证明使用数学整数及 `0..=u32::MAX` 的范围约束编码固定宽度整数。Z3 独立检查从程序生成的证明义务，`sat` 的失败义务附带模型。验证结果依赖解析、类型检查、语义编码、证明条件生成、Z3、Rust 编译器和运行环境正确；当前不输出可由独立内核检查的证明证书。前置条件不可满足会被拒绝，但可满足不代表契约充分表达真实需求。
+**Linux x86-64**：
 
-请勿将原型的 `verified` 理解为生产级安全保证、所有语言特性已验证或机器码已证明。`requires` 在程序入口运行时检查；验证声明仅覆盖满足前置条件的输入。外部输入不满足前置条件时程序会报错退出。
+```sh
+git clone https://github.com/Tinmc189623/Zorix.git
+cd Zorix
+python3 -m pip install --target .tools/z3 z3-solver==5.5.0.0
+export ZORIX_Z3="$PWD/.tools/z3/bin/z3"
+cargo build --locked
+./target/debug/zorix check examples/first-project/main.zx
+./target/debug/zorix build examples/first-project/main.zx --output target/demo
+./target/demo 2 7 8 9
+```
 
-## 测试
+成功时，`check` 输出包含 `"status":"verified"` 的 JSON，程序输出 `9`。示例按顺序接收索引和三个数组元素。已提供示例契约基线；自行编写程序时，可用 `zorix baseline <文件>` 显式创建基线。更多参数和错误示例见 [示例项目](examples/first-project/README.md)。
 
-```text
+## 能力对比
+
+| 维度 | Zorix 当前原型 | Rust | [Rattle 研究预览](https://github.com/anthropics/rattle) |
+|---|---|---|---|
+| 主要方向 | Agent 接口、契约检查与受限所有权模型 | 通用系统编程和安全 Rust | 系统编程与形式化验证 |
+| 功能契约 | 单入口、有限表达式子集；Z3 检查 | 普通 Rust 不内置一般性函数契约证明；可借助外部工具 | 使用 AnTT 表达契约与证明 |
+| 所有权 | 定长 `u32` 数组的移动及共享借用 | 支持更完整的所有权和借用模型 | 类 Rust 的所有权模型与程序逻辑 |
+| 编译证明 | 尚无；生成 Rust 再调用 `rustc` | `rustc` 不是经过形式化验证的编译器 | 项目描述了经过验证的后端，前端等部分仍需信任 |
+| 状态 | 研究原型 | 成熟生态 | 不维护的研究预览 |
+
+比较聚焦各项目的目标和当前公开能力，不代表完整功能清单或性能结论。Zorix 并非已经全面对标 Rattle；具体限制见 [路线图](docs/ROADMAP.md) 和 [所有权模型](docs/OWNERSHIP.md)。
+
+## 机器检查与可信边界
+
+默认构建要求契约基线匹配，且前置条件安全、可满足，函数体安全并满足后置条件。Z3 缺失、报错、超时或结果未知时，默认构建失败。`--experimental` 可显式构建未验证程序，并输出标记；静态所有权错误仍会被拒绝。
+
+结果依赖解析器、类型与所有权检查器、证明条件生成器、Z3、Rust 编译器及运行环境。当前没有独立证明证书，也没有机器码级证明。契约基线由调用方保管；锁定基线不能证明契约完整表达真实需求。完整说明见 [示例项目](examples/first-project/README.md)。
+
+## 开发与贡献
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-测试要求 Z3 可执行文件可用，并覆盖通过、反例、整数溢出、不可满足的前置条件、分支与短路、契约变化、未验证构建和实际运行。
+测试需要 Z3 可执行文件。欢迎通过 Issue 讨论 bug、文档和设计；提交前请阅读 [贡献指南](CONTRIBUTING.md)。请勿将未覆盖的能力描述为已证明。
 
 ## 许可
 
-项目采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE，`LicenseRef-MITNC-1.0`）。第三方依赖按其各自许可使用和分发；请参阅 [第三方声明](THIRD_PARTY.md)。
-
-后续方向见 [路线图](docs/ROADMAP.md)。
+项目采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE，`LicenseRef-MITNC-1.0`），它对特定主体有限制，**不是标准 MIT 或 OSI 开源许可证**。第三方依赖遵循各自许可证，见 [第三方声明](THIRD_PARTY.md)。

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="340" viewBox="0 0 1120 340" role="img" aria-label="Zorix demo">
+<rect width="1120" height="340" rx="18" fill="#111a29"/>
+<rect width="1120" height="55" rx="18" fill="#202c3d"/>
+<circle cx="30" cy="28" r="6" fill="#f48181"/><circle cx="50" cy="28" r="6" fill="#f0c674"/><circle cx="70" cy="28" r="6" fill="#86d9a5"/>
+<text x="100" y="34" fill="#e3eaf1" font-family="Arial, sans-serif" font-size="17">Zorix — real command output, condensed</text>
+<text x="34" y="110" fill="#cad7e6" font-family="Consolas, monospace" font-size="17">$ zorix check examples/first-project/main.zx</text>
+<text x="34" y="142" fill="#81e6ad" font-family="Consolas, monospace" font-size="17">{&quot;status&quot;: &quot;verified&quot;, &quot;ownership_checked&quot;: true, &quot;machine_code_verified&quot;: false}</text>
+<text x="34" y="174" fill="#cad7e6" font-family="Consolas, monospace" font-size="17"></text>
+<text x="34" y="206" fill="#cad7e6" font-family="Consolas, monospace" font-size="17">$ zorix ast examples/first-project/invalid.zx</text>
+<text x="34" y="238" fill="#ffb997" font-family="Consolas, monospace" font-size="17">{&quot;status&quot;: &quot;error&quot;, &quot;code&quot;: &quot;ZRX-OWNERSHIP&quot;}</text>
+<text x="34" y="270" fill="#ffb997" font-family="Consolas, monospace" font-size="17">ownership: cannot move data while shared borrows are active</text>
+<text x="34" y="319" fill="#8fa2b8" font-family="Arial, sans-serif" font-size="14">Source-level verification only · prototype · output rendered from actual runs</text>
+</svg>

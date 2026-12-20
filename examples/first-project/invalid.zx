@@ -1,0 +1,8 @@
+fn main(index: u32, data: [u32; 3]) -> u32
+requires { index < 3 }
+ensures { result == data[index] }
+{
+    let view = borrow data;
+    let owned = move data;
+    return view[index];
+}
