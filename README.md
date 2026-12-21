@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml/badge.svg)](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE) [![Status: prototype](https://img.shields.io/badge/status-research%20prototype-orange)](docs/ROADMAP.md)
 
-> **研究原型，不适用于生产。** 当前只支持单个入口函数、`u32`、定长数组和受限数组借用；验证结果依赖所选验证后端和受信任的工具链，不证明编译器或机器码正确。
+> **研究原型，不适用于生产。** 当前支持单个入口函数、受限纯辅助函数、`u32`、定长数组和受限数组借用；验证结果依赖所选验证后端和受信任的工具链，不证明编译器或机器码正确。
 
 ## 一分钟看懂
 
@@ -23,7 +23,7 @@ ensures { result == data[index] }
 
 验证器检查数组访问的边界和函数契约；所有权检查器拒绝移动后使用或借用未结束时移动所有者。结果使用 JSON 输出，供 Agent 消费。完整代码见 [示例项目](examples/first-project/README.md)。
 
-开发版支持 `u32` / `bool` 局部变量、标量赋值、固定次数循环以及只读访问的独占数组借用，并提供仅适用于无参数确定性程序的自研验证后端。详见 [架构与自研路线](docs/ARCHITECTURE.md)。
+开发版支持带契约的受限纯函数、`u32` / `bool` 局部变量、标量赋值、固定次数循环以及只读访问的独占数组借用，并提供仅适用于无参数且无辅助函数的确定性程序的自研验证后端。详见 [架构与自研路线](docs/ARCHITECTURE.md)。
 
 支持的语法、运算符优先级和错误语义见 [语言指南](docs/LANGUAGE.md)。
 
@@ -61,7 +61,7 @@ cargo build --locked
 
 成功时，`check` 输出包含 `"status":"verified"` 的 JSON，程序输出 `9`。示例按顺序接收索引和三个数组元素。已提供示例契约基线；自行编写程序时，可用 `zorix baseline <文件>` 显式创建基线。更多参数和错误示例见 [示例项目](examples/first-project/README.md)。
 
-对于无参数的确定性程序，可以选用不调用 Z3 的受限自研验证器：`zorix check examples/closed.zx --verifier native`。源码编译依然需要 Rust 工具链；带参数的程序暂不受该后端支持。
+对于无参数且无辅助函数的确定性程序，可以选用不调用 Z3 的受限自研验证器：`zorix check examples/closed.zx --verifier native`。源码编译依然需要 Rust 工具链；带参数或辅助函数的程序暂不受该后端支持。
 
 ## 能力对比
 

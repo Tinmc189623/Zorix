@@ -12,7 +12,17 @@ use std::{
 };
 
 fn fingerprint(p: &Program) -> Result<String, String> {
-    let bytes = serde_json::to_vec(&(&p.params, &p.pre, &p.post)).map_err(|e| e.to_string())?;
+    let bytes = if p.functions.is_empty() {
+        serde_json::to_vec(&(&p.params, &p.pre, &p.post))
+    } else {
+        let contracts: Vec<_> = p
+            .functions
+            .iter()
+            .map(|f| (&f.name, &f.params, &f.pre, &f.post))
+            .collect();
+        serde_json::to_vec(&("zorix.contracts.v2", &p.params, &p.pre, &p.post, contracts))
+    }
+    .map_err(|e| e.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -135,7 +145,7 @@ fn run() -> Result<(), String> {
                 },
                 "result applies to source-level contract only",
                 None,
-                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v2", "ownership_checked":true, "ownership_model":"affine-array-exclusive-v2", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v3", "ownership_checked":true, "ownership_model":"affine-array-exclusive-v2", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

@@ -217,6 +217,12 @@ fn check_bindings_uses(expr: &Expr, bindings: &HashMap<String, Binding>) -> Resu
             check_bindings_uses(left, bindings)?;
             check_bindings_uses(right, bindings)
         }
+        Expr::Call(_, args) => {
+            for arg in args {
+                check_bindings_uses(arg, bindings)?;
+            }
+            Ok(())
+        }
         Expr::Num(_) | Expr::Bool(_) | Expr::Var(_) => Ok(()),
     }
 }

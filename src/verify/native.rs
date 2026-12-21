@@ -19,6 +19,7 @@ fn eval(expr: &Expr, env: &HashMap<String, Value>) -> Result<Value, String> {
             .copied()
             .ok_or_else(|| format!("unknown variable {name}")),
         Expr::Index(_, _) => Err("native verifier does not support arrays".into()),
+        Expr::Call(_, _) => Err("native verifier does not support function calls".into()),
         Expr::Not(inner) => match eval(inner, env)? {
             Bool(x) => Ok(Bool(!x)),
             _ => Err("expected bool".into()),
@@ -68,6 +69,9 @@ fn obligation(name: &str, status: &str, detail: Option<String>) -> Obligation {
 }
 
 pub(super) fn check(program: &Program) -> Result<Outcome, String> {
+    if !program.functions.is_empty() {
+        return Err("native verifier does not support user-defined functions".into());
+    }
     if !program.params.is_empty() {
         return Err("native verifier supports only programs without parameters".into());
     }

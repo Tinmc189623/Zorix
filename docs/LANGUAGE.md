@@ -3,9 +3,13 @@
 本文描述当前实现的有限语言子集，不是完整的系统语言规范。语法使用近似 EBNF；字符串为字面符号，`?` 表示可选，`*` 表示重复。
 
 ```text
-program     = "fn" "main" "(" parameters? ")" "->" "u32"
+program     = helper* "fn" "main" "(" parameters? ")" "->" "u32"
               "requires" "{" expr "}" "ensures" "{" expr "}"
               "{" statement* "return" expr ";" "}" ;
+helper      = "fn" identifier "(" scalar_parameters? ")" "->" "u32"
+              "requires" "{" expr "}" "ensures" "{" expr "}"
+              "{" "return" expr ";" "}" ;
+scalar_parameters = identifier ":" "u32" ("," identifier ":" "u32")* ","? ;
 parameters  = parameter ("," parameter)* ","? ;
 parameter   = identifier ":" ("u32" | "[" "u32" ";" length "]") ;
 statement   = "let" identifier "=" ("move" | "borrow") identifier ";"
@@ -15,7 +19,7 @@ statement   = "let" identifier "=" ("move" | "borrow") identifier ";"
             | "repeat" count "{" (identifier "=" expr ";")+ "}"
             | "end" identifier ";" ;
 expr        = literals, identifiers, array indexing, operators, parenthesized
-              expressions, or "if" expr "{" expr "}" "else" "{" expr "}" ;
+              expressions, calls, or "if" expr "{" expr "}" "else" "{" expr "}" ;
 ```
 
 标识符使用 ASCII 字母或 `_` 开头，之后可使用 ASCII 字母、数字或 `_`；关键字及 `result` 不可作为参数或局部绑定，`__` 开头的名称保留。`//` 引入行注释。数组长度为 1 至 32。仅后置条件可以使用 `result`，其值是函数返回值；契约中的数组参数表示入口快照。
@@ -37,12 +41,20 @@ expr        = literals, identifiers, array indexing, operators, parenthesized
 
 整数除法对非负操作数向下取整；除数为零、取余除数为零、加法或乘法溢出、减法下溢均为错误。默认构建需要在前置条件成立时证明每个局部初始化、函数体及后置条件求值安全；前置条件自身必须对所有入口值安全且至少有一个满足的输入。短路右侧和未选中的 `if` 分支不求值。
 
-`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动和借用规则见 [OWNERSHIP.md](OWNERSHIP.md)。函数调用、数组写入、堆、原始指针、FFI 和并发目前均未实现。
+`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动和借用规则见 [OWNERSHIP.md](OWNERSHIP.md)。数组写入、堆、原始指针、FFI 和并发目前均未实现。
 
 函数体可顺序声明不可变的 `u32` 或 `bool` 局部变量，例如 `let x: u32 = 3 + 4;`。初始化表达式只能引用先前可用的绑定，不支持重复定义或向前引用；每个初始化表达式都要通过安全检查，即使变量没有被后续使用。局部变量不能用于前置或后置条件；后置条件通过 `result` 描述返回值。
 
 `let mut x: u32 = 0;` 或 `let mut flag: bool = true;` 声明可赋值的局部变量；`x = x + 1;` 只允许赋给已声明、同类型的可变标量。参数、不可变局部和数组不可赋值。赋值依次求值，每次右值都须安全，即使结果被覆盖或未使用。
 
 `repeat 3 { x = x + 1; }` 是固定次数循环，次数必须是 1 到 32 的整数常量。循环体只能包含一条或多条标量赋值；不支持嵌套、动态次数、`break` 或 `continue`。编译器展开循环并逐次生成证明条件，展开后的函数体最多 256 条语句。它不使用循环不变量，也不证明一般循环。
+
+## 用户定义函数
+
+在 `main` 前声明辅助函数，例如 `fn inc(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { return x + 1; }`。函数体目前只能包含一个 `return` 表达式，参数和返回值只能是 `u32`；最多 32 个辅助函数，每个函数及调用最多 16 个参数。只能调用已声明的函数，不支持递归、前向引用、函数内语句、数组参数或副作用。契约表达式不能调用函数。
+
+调用按实参顺序求值；未使用的实参也必须安全。Z3 在入口的静态可达调用图上独立检查每个函数的前置条件安全性和可满足性、函数体安全性及后置条件，并在调用点检查实参安全和被调用方前置条件。短路或未选分支中的调用不求值；但静态可达的函数本身仍会被检查。失败、未知或超时默认阻止构建。
+
+包含辅助函数的程序的契约基线涵盖全部辅助函数（包括未调用函数）的名称、签名和前后置条件；更改函数实现不会更新基线，但会重新验证。旧的无辅助函数程序沿用原有基线摘要格式。自研 `native` 后端暂不支持带辅助函数的程序，默认拒绝；显式实验模式仍标记为未验证。
 
 验证依赖解析、类型及所有权检查、证明条件生成、Z3、Rust 编译器和执行环境；它不是对机器码的证明。示例见 [arithmetic.zx](../examples/arithmetic.zx)。

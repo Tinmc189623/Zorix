@@ -21,6 +21,15 @@ pub enum Expr {
     Not(Box<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub pre: Expr,
+    pub post: Expr,
+    pub body: Expr,
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Statement {
@@ -52,6 +61,7 @@ pub enum Statement {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
+    pub functions: Vec<Function>,
     pub params: Vec<Param>,
     pub pre: Expr,
     pub post: Expr,
@@ -193,7 +203,25 @@ impl Parser {
             Expr::Num(parse_u32_literal(&self.take())?)
         } else {
             let name = self.ident()?;
-            if self.eat("[") {
+            if self.eat("(") {
+                let mut args = Vec::new();
+                if !self.eat(")") {
+                    loop {
+                        args.push(self.expr(0)?);
+                        if args.len() > 16 {
+                            return Err("at most 16 call arguments are supported".into());
+                        }
+                        if self.eat(")") {
+                            break;
+                        }
+                        self.need(",")?;
+                        if self.eat(")") {
+                            break;
+                        }
+                    }
+                }
+                Expr::Call(name, args)
+            } else if self.eat("[") {
                 let index = self.expr(0)?;
                 self.need("]")?;
                 Expr::Index(name, Box::new(index))
@@ -238,6 +266,79 @@ fn parse_u32_literal(token: &str) -> Result<u32, String> {
 
 pub fn parse(s: &str) -> Result<Program, String> {
     let mut p = Parser { t: lex(s)?, i: 0 };
+    let mut functions = Vec::new();
+    while p.peek() == "fn" && p.t.get(p.i + 1).is_some_and(|s| s != "main") {
+        p.need("fn")?;
+        let name = p.ident()?;
+        if reserved(&name) || functions.iter().any(|f: &Function| f.name == name) {
+            return Err(format!("reserved or duplicate function {name}"));
+        }
+        if functions.len() >= 32 {
+            return Err("at most 32 helper functions are supported".into());
+        }
+        p.need("(")?;
+        let mut params = Vec::new();
+        let mut env = HashMap::new();
+        if !p.eat(")") {
+            loop {
+                let param = p.ident()?;
+                if reserved(&param) || env.insert(param.clone(), Ty::U32).is_some() {
+                    return Err(format!("reserved or duplicate parameter {param}"));
+                }
+                p.need(":")?;
+                p.need("u32")?;
+                params.push(Param {
+                    name: param,
+                    ty: Ty::U32,
+                });
+                if params.len() > 16 {
+                    return Err("at most 16 function parameters are supported".into());
+                }
+                if p.eat(")") {
+                    break;
+                }
+                p.need(",")?;
+                if p.eat(")") {
+                    break;
+                }
+            }
+        }
+        p.need("->")?;
+        p.need("u32")?;
+        p.need("requires")?;
+        p.need("{")?;
+        let pre = p.expr(0)?;
+        p.need("}")?;
+        p.need("ensures")?;
+        p.need("{")?;
+        let post = p.expr(0)?;
+        p.need("}")?;
+        p.need("{")?;
+        p.need("return")?;
+        let body = p.expr(0)?;
+        p.need(";")?;
+        p.need("}")?;
+        if contains_call(&pre) || contains_call(&post) {
+            return Err("function calls in contracts are not supported".into());
+        }
+        if type_of(&pre, &env, &functions)? != Ty::Bool {
+            return Err(format!("requires of {name} must be boolean"));
+        }
+        if type_of(&body, &env, &functions)? != Ty::U32 {
+            return Err(format!("return of {name} must be u32"));
+        }
+        env.insert("result".into(), Ty::U32);
+        if type_of(&post, &env, &functions)? != Ty::Bool {
+            return Err(format!("ensures of {name} must be boolean"));
+        }
+        functions.push(Function {
+            name,
+            params,
+            pre,
+            post,
+            body,
+        });
+    }
     p.need("fn")?;
     p.need("main")?;
     p.need("(")?;
@@ -280,6 +381,9 @@ pub fn parse(s: &str) -> Result<Program, String> {
     p.need("{")?;
     let post = p.expr(0)?;
     p.need("}")?;
+    if contains_call(&pre) || contains_call(&post) {
+        return Err("function calls in contracts are not supported".into());
+    }
     p.need("{")?;
     let mut statements = Vec::new();
     while p.peek() != "return" && p.peek() != "<eof>" {
@@ -383,7 +487,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
     if p.peek() != "<eof>" {
         return Err(format!("unsupported trailing token {}", p.peek()));
     }
-    if type_of(&pre, &env)? != Ty::Bool {
+    if type_of(&pre, &env, &functions)? != Ty::Bool {
         return Err("requires must be boolean".into());
     }
     let ownership = crate::ownership::analyze(&params, &statements)?;
@@ -402,7 +506,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
             }
-            if type_of(value, &local_env)? != *ty {
+            if type_of(value, &local_env, &functions)? != *ty {
                 return Err(format!("local {name} has an incompatible initializer"));
             }
             body_env.insert(name.clone(), ty.clone());
@@ -418,7 +522,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
             }
-            if Some(&type_of(value, &local_env)?) != body_env.get(name) {
+            if Some(&type_of(value, &local_env, &functions)?) != body_env.get(name) {
                 return Err(format!("assignment to {name} has an incompatible type"));
             }
             local_index += 1;
@@ -428,14 +532,15 @@ pub fn parse(s: &str) -> Result<Program, String> {
         body_env.insert(name.clone(), Ty::Array(*len));
     }
     crate::ownership::check_uses(&body, &ownership)?;
-    if type_of(&body, &body_env)? != Ty::U32 {
+    if type_of(&body, &body_env, &functions)? != Ty::U32 {
         return Err("return expression must be u32".into());
     }
     env.insert("result".into(), Ty::U32);
-    if type_of(&post, &env)? != Ty::Bool {
+    if type_of(&post, &env, &functions)? != Ty::Bool {
         return Err("ensures must be boolean".into());
     }
     Ok(Program {
+        functions,
         params,
         pre,
         post,
@@ -443,12 +548,31 @@ pub fn parse(s: &str) -> Result<Program, String> {
         body,
     })
 }
-fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
+fn contains_call(e: &Expr) -> bool {
+    match e {
+        Expr::Call(_, _) => true,
+        Expr::Index(_, inner) | Expr::Not(inner) => contains_call(inner),
+        Expr::Bin(_, left, right) => contains_call(left) || contains_call(right),
+        Expr::If(cond, left, right) => {
+            contains_call(cond) || contains_call(left) || contains_call(right)
+        }
+        Expr::Num(_) | Expr::Bool(_) | Expr::Var(_) => false,
+    }
+}
+fn reserved(name: &str) -> bool {
+    name.starts_with("__")
+        || [
+            "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
+            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
+        ]
+        .contains(&name)
+}
+fn type_of(e: &Expr, env: &HashMap<String, Ty>, functions: &[Function]) -> Result<Ty, String> {
     match e {
         Expr::Num(_) => Ok(Ty::U32),
         Expr::Bool(_) => Ok(Ty::Bool),
         Expr::Not(e) => {
-            if type_of(e, env)? == Ty::Bool {
+            if type_of(e, env, functions)? == Ty::Bool {
                 Ok(Ty::Bool)
             } else {
                 Err("! requires a boolean operand".into())
@@ -464,14 +588,14 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
             if !matches!(env.get(v), Some(Ty::Array(_))) {
                 return Err(format!("{v} is not an array"));
             }
-            if type_of(idx, env)? != Ty::U32 {
+            if type_of(idx, env, functions)? != Ty::U32 {
                 return Err("index must be u32".into());
             }
             Ok(Ty::U32)
         }
         Expr::Bin(op, a, b) => {
-            let ta = type_of(a, env)?;
-            let tb = type_of(b, env)?;
+            let ta = type_of(a, env, functions)?;
+            let tb = type_of(b, env, functions)?;
             match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::U32),
                 "<" | "<=" | ">" | ">=" if ta == Ty::U32 && tb == Ty::U32 => Ok(Ty::Bool),
@@ -481,14 +605,29 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>) -> Result<Ty, String> {
             }
         }
         Expr::If(c, a, b) => {
-            let ct = type_of(c, env)?;
-            let at = type_of(a, env)?;
-            let bt = type_of(b, env)?;
+            let ct = type_of(c, env, functions)?;
+            let at = type_of(a, env, functions)?;
+            let bt = type_of(b, env, functions)?;
             if ct != Ty::Bool || at != bt {
                 Err("if requires a boolean condition and branches of the same type".into())
             } else {
                 Ok(at)
             }
+        }
+        Expr::Call(name, args) => {
+            let f = functions
+                .iter()
+                .find(|f| f.name == *name)
+                .ok_or_else(|| format!("unknown or forward/recursive function {name}"))?;
+            if args.len() != f.params.len() {
+                return Err(format!("incorrect argument count for {name}"));
+            }
+            for arg in args {
+                if type_of(arg, env, functions)? != Ty::U32 {
+                    return Err(format!("arguments to {name} must be u32"));
+                }
+            }
+            Ok(Ty::U32)
         }
     }
 }
@@ -533,10 +672,24 @@ fn rust_expr(e: &Expr) -> String {
             rust_expr(a),
             rust_expr(b)
         ),
+        Expr::Call(name, args) => format!(
+            "z_fn_{name}({})",
+            args.iter().map(rust_expr).collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
-    let mut out = String::from("fn main() {\n let mut __args = std::env::args().skip(1);\n");
+    let mut out = String::new();
+    for f in &p.functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| format!("v_{}: u32", p.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("fn z_fn_{}({params}) -> u32 {{\n assert!({}, \"precondition failed\");\n let v_result = {};\n assert!({}, \"postcondition failed\");\n v_result\n}}\n", f.name, rust_expr(&f.pre), rust_expr(&f.body), rust_expr(&f.post)));
+    }
+    out.push_str("fn main() {\n let mut __args = std::env::args().skip(1);\n");
     if !verified {
         out.push_str(" eprintln!(\"ZORIX EXPERIMENTAL: UNVERIFIED\");\n");
     }

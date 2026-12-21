@@ -513,6 +513,129 @@ fn exclusive_borrow_rejects_aliasing_and_expired_uses() {
         assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{body}: {out}");
     }
 }
+
+const FUNCTION_PROGRAM: &str = "fn inc(x: u32) -> u32 requires { x < 4294967295 } ensures { result == x + 1 } { return x + 1; } fn twice(x: u32) -> u32 requires { x < 4294967294 } ensures { result == x + 2 } { return inc(inc(x)); } fn main(x: u32) -> u32 requires { x < 100 } ensures { result == x + 2 } { let y: u32 = twice(x); return y; }";
+
+#[test]
+fn verifies_and_executes_user_functions_and_nested_calls() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new(FUNCTION_PROGRAM);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "functions.exe"]);
+    assert!(
+        ok && out.contains("function:inc:postcondition")
+            && out.contains("function:twice:postcondition"),
+        "{out}"
+    );
+    let output = Command::new(c.dir.join("functions.exe"))
+        .arg("5")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+}
+
+#[test]
+fn rejects_callee_contract_and_call_site_failures() {
+    assert!(solver_available(), "Z3 required");
+    for (source, expected) in [
+        ("fn id(x: u32) -> u32 requires { true } ensures { result == 1 } { return x; } fn main() -> u32 requires { true } ensures { true } { return id(1); }", "function:id:postcondition"),
+        ("fn id(x: u32) -> u32 requires { x > 0 } ensures { result == x } { return x; } fn main() -> u32 requires { true } ensures { true } { return id(0); }", "body_safety"),
+        ("fn first(x: u32, y: u32) -> u32 requires { true } ensures { result == x } { return x; } fn main(x: u32) -> u32 requires { true } ensures { true } { return first(1, 10 / x); }", "body_safety"),
+    ] {
+        let c = Case::new(source); c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(!ok && out.contains(expected), "{out}");
+    }
+}
+
+#[test]
+fn function_contract_baselines_lock_contracts_not_implementations() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new(FUNCTION_PROGRAM);
+    c.accept();
+    fs::write(
+        c.dir.join("main.zx"),
+        FUNCTION_PROGRAM.replace("result == x + 1", "result >= x"),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("contract differs"), "{out}");
+    fs::write(
+        c.dir.join("main.zx"),
+        FUNCTION_PROGRAM.replacen("return x + 1;", "return x;", 1),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("function:inc:postcondition"), "{out}");
+}
+
+#[test]
+fn function_calls_reject_bad_signatures_cycles_and_moved_arrays() {
+    for source in [
+        "fn main() -> u32 requires { true } ensures { true } { return missing(1); }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return f(x); } fn main() -> u32 requires { true } ensures { true } { return f(1); }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return x; } fn main() -> u32 requires { true } ensures { true } { return f(true); }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return x; } fn main() -> u32 requires { true } ensures { true } { return f(); }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return x; } fn main(a: [u32; 1]) -> u32 requires { true } ensures { true } { let b = move a; return f(a[0]); }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return x; } fn main(x: u32) -> u32 requires { f(x) == x } ensures { true } { return x; }",
+        "fn f(x: u32) -> u32 requires { true } ensures { true } { return x; } fn g(x: u32) -> u32 requires { true } ensures { result == f(x) } { return x; } fn main() -> u32 requires { true } ensures { true } { return g(0); }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "accepted {source}");
+        assert!(!c.run(&["check", "main.zx", "--experimental"]).0, "accepted experimentally {source}");
+    }
+}
+
+#[test]
+fn function_arguments_are_eager_scoped_and_short_circuit_aware() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn diff(x: u32, y: u32) -> u32 requires { x >= y } ensures { result == x - y } { return x - y; } fn main(x: u32) -> u32 requires { x < 4 } ensures { result == 4 - x } { return diff(4, x); }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "scopes.exe"]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("scopes.exe"))
+        .arg("1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "3");
+    let source = "fn id(x: u32) -> u32 requires { true } ensures { result == x } { return x; } fn main() -> u32 requires { true } ensures { result == 0 } { return if false { id(1 / 0) } else { 0 }; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn native_backend_fails_closed_for_user_functions() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new("fn f() -> u32 requires { true } ensures { result == 1 } { return 1; } fn main() -> u32 requires { true } ensures { result == 1 } { return f(); }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx", "--verifier", "native"]);
+    assert!(
+        !ok && out.contains("does not support user-defined functions"),
+        "{out}"
+    );
+    let (ok, out) = c.run(&["check", "main.zx", "--verifier", "z3"]);
+    assert!(ok, "{out}");
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--experimental",
+        "--output",
+        "experimental-function.exe",
+    ]);
+    assert!(ok && out.contains("experimental_unverified"), "{out}");
+    let output = Command::new(c.dir.join("experimental-function.exe"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UNVERIFIED"));
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);
