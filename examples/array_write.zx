@@ -1,0 +1,10 @@
+fn main(index: u32, data: [u32; 3]) -> u32
+requires { index < 3 && data[index] < 100 }
+ensures { result == data[index] && final(data[index]) == data[index] + 1 }
+{
+    let view = borrow mut data;
+    let old: u32 = view[index];
+    view[index] = old + 1;
+    end view;
+    return old;
+}

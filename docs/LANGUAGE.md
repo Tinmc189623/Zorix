@@ -16,10 +16,13 @@ statement   = "let" identifier "=" ("move" | "borrow") identifier ";"
             | "let" identifier "=" "borrow" "mut" identifier ";"
             | "let" "mut"? identifier ":" ("u32" | "bool") "=" expr ";"
             | identifier "=" expr ";"
-            | "repeat" count "{" (identifier "=" expr ";")+ "}"
+            | identifier "[" expr "]" "=" expr ";"
+            | "repeat" count "{" (assignment)+ "}"
             | "end" identifier ";" ;
+assignment  = identifier "=" expr ";" | identifier "[" expr "]" "=" expr ";" ;
 expr        = literals, identifiers, array indexing, operators, parenthesized
               expressions, calls, or "if" expr "{" expr "}" "else" "{" expr "}" ;
+post_expr   = expr including "final" "(" identifier "[" expr "]" ")" ;
 ```
 
 标识符使用 ASCII 字母或 `_` 开头，之后可使用 ASCII 字母、数字或 `_`；关键字及 `result` 不可作为参数或局部绑定，`__` 开头的名称保留。`//` 引入行注释。数组长度为 1 至 32。仅后置条件可以使用 `result`，其值是函数返回值；契约中的数组参数表示入口快照。
@@ -41,13 +44,19 @@ expr        = literals, identifiers, array indexing, operators, parenthesized
 
 整数除法对非负操作数向下取整；除数为零、取余除数为零、加法或乘法溢出、减法下溢均为错误。默认构建需要在前置条件成立时证明每个局部初始化、函数体及后置条件求值安全；前置条件自身必须对所有入口值安全且至少有一个满足的输入。短路右侧和未选中的 `if` 分支不求值。
 
-`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动和借用规则见 [OWNERSHIP.md](OWNERSHIP.md)。数组写入、堆、原始指针、FFI 和并发目前均未实现。
+`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动和借用规则见 [OWNERSHIP.md](OWNERSHIP.md)。堆、原始指针、FFI 和并发目前均未实现。
 
 函数体可顺序声明不可变的 `u32` 或 `bool` 局部变量，例如 `let x: u32 = 3 + 4;`。初始化表达式只能引用先前可用的绑定，不支持重复定义或向前引用；每个初始化表达式都要通过安全检查，即使变量没有被后续使用。局部变量不能用于前置或后置条件；后置条件通过 `result` 描述返回值。
 
-`let mut x: u32 = 0;` 或 `let mut flag: bool = true;` 声明可赋值的局部变量；`x = x + 1;` 只允许赋给已声明、同类型的可变标量。参数、不可变局部和数组不可赋值。赋值依次求值，每次右值都须安全，即使结果被覆盖或未使用。
+`let mut x: u32 = 0;` 或 `let mut flag: bool = true;` 声明可赋值的局部变量；`x = x + 1;` 只允许赋给已声明、同类型的可变标量。标量参数和不可变局部不可赋值。赋值依次求值，每次右值都须安全，即使结果被覆盖或未使用。
 
-`repeat 3 { x = x + 1; }` 是固定次数循环，次数必须是 1 到 32 的整数常量。循环体只能包含一条或多条标量赋值；不支持嵌套、动态次数、`break` 或 `continue`。编译器展开循环并逐次生成证明条件，展开后的函数体最多 256 条语句。它不使用循环不变量，也不证明一般循环。
+`repeat 3 { x = x + 1; }` 是固定次数循环，次数必须是 1 到 32 的整数常量。循环体只能包含一条或多条标量赋值或数组元素写入；不支持嵌套、动态次数、`break` 或 `continue`。编译器展开循环并逐次生成证明条件，展开后的函数体最多 256 条语句。它不使用循环不变量，也不证明一般循环。
+
+## 数组写入和出口快照
+
+`a[i] = value;` 更新定长数组中的一个 `u32` 元素。索引和值在写入前按顺序求值，允许读取写入前的数组状态；两者均必须安全，且索引必须在范围内。只有没有活动借用的所有者，或其有效独占借用可以写入。共享借用、已结束借用、已移动的所有者以及借用期间的所有者都不可写；这些规则在实验模式下也会检查。
+
+入口函数的 `ensures` 中，`a[i]` 仍表示入口快照；`final(a[i])` 表示所有写入后的出口状态，`a` 必须是入口数组参数，即使所有权已移动。两种索引都需通过边界和求值安全检查；`final` 仅可出现在入口函数的后置条件中，不能用于函数体或前置条件。示例见 [array_write.zx](../examples/array_write.zx)。该模型只覆盖定长数组，不涵盖堆或一般指针。
 
 ## 用户定义函数
 

@@ -636,6 +636,165 @@ fn native_backend_fails_closed_for_user_functions() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("UNVERIFIED"));
 }
+
+#[test]
+fn array_writes_verify_entry_and_final_snapshots() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { final(a[i]) == 7 && result == a[i] && (i == 0 || final(a[0]) == a[0]) } { let before: u32 = a[i]; a[i] = 7; return before; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "store.exe"]);
+    assert!(ok && out.contains("store_safety:a"), "{out}");
+    let output = Command::new(c.dir.join("store.exe"))
+        .args(["1", "11", "22", "33"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "22");
+}
+
+#[test]
+fn array_writes_follow_moves_mutable_borrows_and_repeat() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn main(i: u32, a: [u32; 2]) -> u32 requires { i < 2 && a[i] < 10 } ensures { final(a[i]) == a[i] + 2 && result == final(a[i]) } { let owned = move a; let view = borrow mut owned; repeat 2 { view[i] = view[i] + 1; } end view; return owned[i]; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "mut-store.exe"]);
+    assert!(ok && out.matches("store_safety:view").count() == 2, "{out}");
+    let output = Command::new(c.dir.join("mut-store.exe"))
+        .args(["1", "1", "4"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "6");
+}
+
+#[test]
+fn unsafe_array_writes_and_wrong_final_contract_are_rejected() {
+    assert!(solver_available(), "Z3 required");
+    for (source, expected) in [
+        ("fn main(i: u32, a: [u32; 2]) -> u32 requires { true } ensures { true } { a[i] = 1; return 0; }", "store_safety:a"),
+        ("fn main(x: u32, a: [u32; 2]) -> u32 requires { true } ensures { true } { a[0] = 1 / x; return 0; }", "store_safety:a"),
+        ("fn main(a: [u32; 2]) -> u32 requires { true } ensures { final(a[0]) == a[0] } { a[0] = 1; return 0; }", "postcondition"),
+        ("fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { a[0] = 4294967295; a[0] = a[0] + 1; return 0; }", "store_safety:a"),
+    ] {
+        let c = Case::new(source); c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(!ok && out.contains(expected), "{out}");
+    }
+}
+
+#[test]
+fn array_writes_reject_illegal_borrows_and_contract_positions() {
+    for body in [
+        "let r = borrow a; a[0] = 1; return r[0]; }",
+        "let r = borrow a; r[0] = 1; return 0; }",
+        "let r = borrow mut a; a[0] = 1; return r[0]; }",
+        "let r = borrow mut a; end r; r[0] = 1; return 0; }",
+        "let b = move a; a[0] = 1; return b[0]; }",
+    ] {
+        let c = Case::new(&format!(
+            "fn main(a: [u32; 2]) -> u32 requires {{ true }} ensures {{ true }} {{ {body}"
+        ));
+        let (ok, out) = c.run(&["ast", "main.zx"]);
+        assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{body}: {out}");
+        assert!(!c.run(&["check", "main.zx", "--experimental"]).0);
+    }
+    for source in [
+        "fn main(a: [u32; 2]) -> u32 requires { final(a[0]) == 0 } ensures { true } { return 0; }",
+        "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { return final(a[0]); }",
+        "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { a[true] = 1; return 0; }",
+        "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { a[0] = true; return 0; }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "accepted {source}");
+    }
+}
+
+#[test]
+fn array_store_checks_function_calls_and_independent_arrays() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn inc(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { return x + 1; } fn main(i: u32, a: [u32; 2], b: [u32; 2]) -> u32 requires { i < 2 && a[i] < 100 } ensures { final(a[i]) == a[i] + 1 && final(b[i]) == b[i] && result == final(a[i]) } { a[i] = inc(a[i]); return a[i]; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "store-call.exe"]);
+    assert!(ok && out.contains("function:inc:postcondition"), "{out}");
+    let output = Command::new(c.dir.join("store-call.exe"))
+        .args(["1", "7", "8", "13", "14"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "9");
+    let invalid = source.replace("result == x + 1", "result == x");
+    let c = Case::new(&invalid);
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("function:inc:postcondition"), "{out}");
+}
+
+#[test]
+fn array_store_preserves_old_contract_and_checks_final_bounds() {
+    assert!(solver_available(), "Z3 required");
+    let source =
+        "fn main(a: [u32; 2]) -> u32 requires { true } ensures { result == a[0] } { return a[0]; }";
+    let c = Case::new(source);
+    c.accept();
+    fs::write(
+        c.dir.join("main.zx"),
+        source.replace("return a[0];", "let old: u32 = a[0]; a[0] = 9; return old;"),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "old-contract.exe"]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("old-contract.exe"))
+        .args(["5", "6"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5");
+    let c = Case::new("fn main(i: u32, a: [u32; 2]) -> u32 requires { true } ensures { final(a[i]) == 1 } { a[0] = 1; return 0; }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("postcondition_safety"), "{out}");
+}
+
+#[test]
+fn array_final_snapshot_handles_live_borrow_and_prewrite_index() {
+    assert!(solver_available(), "Z3 required");
+    let source = "fn main(a: [u32; 2]) -> u32 requires { a[0] < 2 } ensures { final(a[a[0]]) == 5 && result == final(a[0]) } { let r = borrow mut a; r[r[0]] = 5; return r[0]; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "live-borrow.exe"]);
+    assert!(ok, "{out}");
+    for (args, expected) in [(["0", "9"], "5"), (["1", "9"], "1")] {
+        let output = Command::new(c.dir.join("live-borrow.exe"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);
