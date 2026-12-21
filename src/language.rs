@@ -18,6 +18,7 @@ pub enum Expr {
     Bool(bool),
     Var(String),
     Index(String, Box<Expr>),
+    FinalIndex(String, Box<Expr>),
     Not(Box<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -56,6 +57,11 @@ pub enum Statement {
     },
     Assign {
         name: String,
+        value: Expr,
+    },
+    Store {
+        name: String,
+        index: Expr,
         value: Expr,
     },
 }
@@ -114,6 +120,7 @@ fn lex(s: &str) -> Result<Vec<String>, String> {
 struct Parser {
     t: Vec<String>,
     i: usize,
+    allow_final: bool,
 }
 impl Parser {
     fn peek(&self) -> &str {
@@ -190,6 +197,17 @@ impl Parser {
             let e = self.expr(0)?;
             self.need(")")?;
             e
+        } else if self.eat("final") {
+            if !self.allow_final {
+                return Err("final is only allowed in the entry postcondition".into());
+            }
+            self.need("(")?;
+            let name = self.ident()?;
+            self.need("[")?;
+            let index = self.expr(0)?;
+            self.need("]")?;
+            self.need(")")?;
+            Expr::FinalIndex(name, Box::new(index))
         } else if self.eat("true") {
             Expr::Bool(true)
         } else if self.eat("false") {
@@ -248,6 +266,24 @@ impl Parser {
         }
         Ok(lhs)
     }
+    fn assignment(&mut self) -> Result<Statement, String> {
+        let name = self.ident()?;
+        let index = if self.eat("[") {
+            let index = self.expr(0)?;
+            self.need("]")?;
+            Some(index)
+        } else {
+            None
+        };
+        self.need("=")?;
+        let value = self.expr(0)?;
+        self.need(";")?;
+        Ok(if let Some(index) = index {
+            Statement::Store { name, index, value }
+        } else {
+            Statement::Assign { name, value }
+        })
+    }
 }
 
 fn parse_u32_literal(token: &str) -> Result<u32, String> {
@@ -265,7 +301,11 @@ fn parse_u32_literal(token: &str) -> Result<u32, String> {
 }
 
 pub fn parse(s: &str) -> Result<Program, String> {
-    let mut p = Parser { t: lex(s)?, i: 0 };
+    let mut p = Parser {
+        t: lex(s)?,
+        i: 0,
+        allow_final: false,
+    };
     let mut functions = Vec::new();
     while p.peek() == "fn" && p.t.get(p.i + 1).is_some_and(|s| s != "main") {
         p.need("fn")?;
@@ -349,7 +389,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let name = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
+                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -379,7 +419,9 @@ pub fn parse(s: &str) -> Result<Program, String> {
     p.need("}")?;
     p.need("ensures")?;
     p.need("{")?;
+    p.allow_final = true;
     let post = p.expr(0)?;
+    p.allow_final = false;
     p.need("}")?;
     if contains_call(&pre) || contains_call(&post) {
         return Err("function calls in contracts are not supported".into());
@@ -401,11 +443,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 if p.peek() == "<eof>" {
                     return Err("unterminated repeat body".into());
                 }
-                let name = p.ident()?;
-                p.need("=")?;
-                let value = p.expr(0)?;
-                p.need(";")?;
-                loop_body.push(Statement::Assign { name, value });
+                loop_body.push(p.assignment()?);
                 if loop_body.len() > 256 {
                     return Err("repeat body exceeds 256 statements".into());
                 }
@@ -428,7 +466,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let to = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
+                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -467,11 +505,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 _ => return Err(format!("expected move or borrow, got {op}")),
             });
         } else {
-            let name = p.ident()?;
-            p.need("=")?;
-            let value = p.expr(0)?;
-            p.need(";")?;
-            statements.push(Statement::Assign { name, value });
+            statements.push(p.assignment()?);
         }
         if statements.len() > 256 {
             return Err("function body exceeds 256 statements".into());
@@ -526,6 +560,20 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 return Err(format!("assignment to {name} has an incompatible type"));
             }
             local_index += 1;
+        } else if let Statement::Store { name, index, value } = statement {
+            let mut local_env = body_env.clone();
+            for (alias, (_, len)) in &ownership.let_arrays[local_index] {
+                local_env.insert(alias.clone(), Ty::Array(*len));
+            }
+            if !matches!(local_env.get(name), Some(Ty::Array(_))) {
+                return Err(format!("{name} is not an array"));
+            }
+            if type_of(index, &local_env, &functions)? != Ty::U32
+                || type_of(value, &local_env, &functions)? != Ty::U32
+            {
+                return Err("array index and value must be u32".into());
+            }
+            local_index += 1;
         }
     }
     for (name, (_, len)) in &ownership.live_arrays {
@@ -551,7 +599,9 @@ pub fn parse(s: &str) -> Result<Program, String> {
 fn contains_call(e: &Expr) -> bool {
     match e {
         Expr::Call(_, _) => true,
-        Expr::Index(_, inner) | Expr::Not(inner) => contains_call(inner),
+        Expr::Index(_, inner) | Expr::FinalIndex(_, inner) | Expr::Not(inner) => {
+            contains_call(inner)
+        }
         Expr::Bin(_, left, right) => contains_call(left) || contains_call(right),
         Expr::If(cond, left, right) => {
             contains_call(cond) || contains_call(left) || contains_call(right)
@@ -563,7 +613,7 @@ fn reserved(name: &str) -> bool {
     name.starts_with("__")
         || [
             "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
-            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
+            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
         ]
         .contains(&name)
 }
@@ -584,7 +634,7 @@ fn type_of(e: &Expr, env: &HashMap<String, Ty>, functions: &[Function]) -> Resul
             Some(_) => Err(format!("array {v} must be indexed")),
             None => Err(format!("unknown variable {v}")),
         },
-        Expr::Index(v, idx) => {
+        Expr::Index(v, idx) | Expr::FinalIndex(v, idx) => {
             if !matches!(env.get(v), Some(Ty::Array(_))) {
                 return Err(format!("{v} is not an array"));
             }
@@ -638,6 +688,7 @@ fn rust_expr(e: &Expr) -> String {
         Expr::Not(inner) => format!("(!{})", rust_expr(inner)),
         Expr::Var(s) => format!("v_{s}"),
         Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr(i)),
+        Expr::FinalIndex(s, i) => format!("__zorix_final_{s}[({}) as usize]", rust_expr(i)),
         Expr::Bin(op, a, b) => match op.as_str() {
             "+" => format!(
                 "({}).checked_add({}).expect(\"u32 overflow\")",
@@ -704,7 +755,16 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
         " assert!({}, \"precondition failed\");\n",
         rust_expr(&p.pre)
     ));
-    for stmt in &p.statements {
+    let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
+    for param in &p.params {
+        if matches!(param.ty, Ty::Array(_)) {
+            out.push_str(&format!(
+                " let __zorix_input_{} = v_{};\n",
+                param.name, param.name
+            ));
+        }
+    }
+    for (statement_index, stmt) in p.statements.iter().enumerate() {
         match stmt {
             Statement::Move { from, to } => out.push_str(&format!(" let mut v_{to} = v_{from};\n")),
             Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
@@ -732,8 +792,27 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
             Statement::Assign { name, value } => {
                 out.push_str(&format!(" v_{name} = {};\n", rust_expr(value)))
             }
+            Statement::Store { name, index, value } => {
+                out.push_str(&format!(" let __zorix_index_{statement_index} = {};\n let __zorix_value_{statement_index} = {};\n v_{name}[__zorix_index_{statement_index} as usize] = __zorix_value_{statement_index};\n", rust_expr(index), rust_expr(value)));
+            }
         }
     }
-    out.push_str(&format!(" let v_result = {};\n assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n", rust_expr(&p.body),rust_expr(&p.post)));
+    out.push_str(&format!(" let v_result = {};\n", rust_expr(&p.body)));
+    for param in &p.params {
+        if matches!(param.ty, Ty::Array(_)) {
+            let owner = ownership
+                .final_owners
+                .get(&param.name)
+                .ok_or("missing final array owner")?;
+            out.push_str(&format!(
+                " let __zorix_final_{} = v_{};\n let v_{} = __zorix_input_{};\n",
+                param.name, owner, param.name, param.name
+            ));
+        }
+    }
+    out.push_str(&format!(
+        " assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n",
+        rust_expr(&p.post)
+    ));
     Ok(out)
 }

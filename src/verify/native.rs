@@ -18,7 +18,9 @@ fn eval(expr: &Expr, env: &HashMap<String, Value>) -> Result<Value, String> {
             .get(name)
             .copied()
             .ok_or_else(|| format!("unknown variable {name}")),
-        Expr::Index(_, _) => Err("native verifier does not support arrays".into()),
+        Expr::Index(_, _) | Expr::FinalIndex(_, _) => {
+            Err("native verifier does not support arrays".into())
+        }
         Expr::Call(_, _) => Err("native verifier does not support function calls".into()),
         Expr::Not(inner) => match eval(inner, env)? {
             Bool(x) => Ok(Bool(!x)),

@@ -19,6 +19,7 @@ pub struct Ownership {
     bindings: HashMap<String, Binding>,
     pub live_arrays: HashMap<String, (String, usize)>,
     pub let_arrays: Vec<HashMap<String, (String, usize)>>,
+    pub final_owners: HashMap<String, String>,
 }
 
 pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, String> {
@@ -52,6 +53,34 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 names.insert(name.clone());
             }
             Statement::Assign { value, .. } => {
+                check_bindings_uses(value, &bindings)?;
+                let_arrays.push(live_arrays(&bindings));
+            }
+            Statement::Store { name, index, value } => {
+                let binding = bindings
+                    .get(name)
+                    .ok_or_else(|| format!("ownership: unknown array {name}"))?;
+                if !binding.live {
+                    return Err(format!("ownership: use of moved or ended binding {name}"));
+                }
+                match binding.kind {
+                    Kind::Owner {
+                        loans: 0,
+                        exclusive: false,
+                    }
+                    | Kind::Mutable { .. } => {}
+                    Kind::Owner { .. } => {
+                        return Err(format!(
+                            "ownership: cannot write {name} while a borrow is active"
+                        ))
+                    }
+                    Kind::Shared { .. } => {
+                        return Err(format!(
+                            "ownership: cannot write through shared borrow {name}"
+                        ))
+                    }
+                }
+                check_bindings_uses(index, &bindings)?;
                 check_bindings_uses(value, &bindings)?;
                 let_arrays.push(live_arrays(&bindings));
             }
@@ -131,7 +160,10 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                             },
                         );
                     }
-                    Statement::End { .. } | Statement::Let { .. } | Statement::Assign { .. } => {
+                    Statement::End { .. }
+                    | Statement::Let { .. }
+                    | Statement::Assign { .. }
+                    | Statement::Store { .. } => {
                         unreachable!()
                     }
                 }
@@ -167,10 +199,21 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
         }
     }
     let live_arrays = live_arrays(&bindings);
+    let final_owners = bindings
+        .iter()
+        .filter_map(|(name, b)| {
+            if b.live && matches!(b.kind, Kind::Owner { .. }) {
+                Some((b.origin.clone(), name.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     Ok(Ownership {
         bindings,
         live_arrays,
         let_arrays,
+        final_owners,
     })
 }
 
@@ -188,7 +231,7 @@ pub fn check_uses(expr: &Expr, ownership: &Ownership) -> Result<(), String> {
 
 fn check_bindings_uses(expr: &Expr, bindings: &HashMap<String, Binding>) -> Result<(), String> {
     match expr {
-        Expr::Index(name, index) => {
+        Expr::Index(name, index) | Expr::FinalIndex(name, index) => {
             if let Some(binding) = bindings.get(name) {
                 if !binding.live {
                     return Err(format!("ownership: use of moved or ended binding {name}"));

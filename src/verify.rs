@@ -28,13 +28,15 @@ fn enc(
     e: &Expr,
     arrays: &HashMap<String, (String, usize)>,
     functions: &[Function],
+    current: bool,
 ) -> Result<Encoded, String> {
-    enc_inner(e, arrays, functions, &mut 0)
+    enc_inner(e, arrays, functions, current, &mut 0)
 }
 fn enc_inner(
     e: &Expr,
     arrays: &HashMap<String, (String, usize)>,
     functions: &[Function],
+    current: bool,
     counter: &mut usize,
 ) -> Result<Encoded, String> {
     *counter += 1;
@@ -51,7 +53,7 @@ fn enc_inner(
         Expr::Num(n) => safe(n.to_string()),
         Expr::Bool(b) => safe(b.to_string()),
         Expr::Not(inner) => {
-            let inner = enc_inner(inner, arrays, functions, counter)?;
+            let inner = enc_inner(inner, arrays, functions, current, counter)?;
             Ok(Encoded {
                 value: format!("(not {})", inner.value),
                 safe: inner.safe,
@@ -62,14 +64,19 @@ fn enc_inner(
         } else {
             format!("v_s_{v}")
         }),
-        Expr::Index(v, i) => {
-            let idx = enc_inner(i, arrays, functions, counter)?;
+        Expr::Index(v, i) | Expr::FinalIndex(v, i) => {
+            let idx = enc_inner(i, arrays, functions, current, counter)?;
             let (origin, n) = arrays.get(v).ok_or("unknown array")?;
             let n = *n;
-            let mut val = format!("v_a_{}_{}_{}", origin.len(), origin, n - 1);
+            let prefix = if current || matches!(e, Expr::FinalIndex(..)) {
+                "v_c"
+            } else {
+                "v_a"
+            };
+            let mut val = format!("{prefix}_{}_{}_{}", origin.len(), origin, n - 1);
             for k in (0..n - 1).rev() {
                 val = format!(
-                    "(ite (= {} {}) v_a_{}_{}_{} {})",
+                    "(ite (= {} {}) {prefix}_{}_{}_{} {})",
                     idx.value,
                     k,
                     origin.len(),
@@ -87,8 +94,8 @@ fn enc_inner(
             })
         }
         Expr::Bin(op, a, b) => {
-            let a = enc_inner(a, arrays, functions, counter)?;
-            let b = enc_inner(b, arrays, functions, counter)?;
+            let a = enc_inner(a, arrays, functions, current, counter)?;
+            let b = enc_inner(b, arrays, functions, current, counter)?;
             let value = match op.as_str() {
                 "==" => format!("(= {} {})", a.value, b.value),
                 "!=" => format!("(not (= {} {}))", a.value, b.value),
@@ -115,9 +122,9 @@ fn enc_inner(
             })
         }
         Expr::If(c, a, b) => {
-            let c = enc_inner(c, arrays, functions, counter)?;
-            let a = enc_inner(a, arrays, functions, counter)?;
-            let b = enc_inner(b, arrays, functions, counter)?;
+            let c = enc_inner(c, arrays, functions, current, counter)?;
+            let a = enc_inner(a, arrays, functions, current, counter)?;
+            let b = enc_inner(b, arrays, functions, current, counter)?;
             Ok(Encoded {
                 value: format!("(ite {} {} {})", c.value, a.value, b.value),
                 safe: format!("(and {} (ite {} {} {}))", c.safe, c.value, a.safe, b.safe),
@@ -131,11 +138,11 @@ fn enc_inner(
             let id = *counter;
             let args = args
                 .iter()
-                .map(|arg| enc_inner(arg, arrays, functions, counter))
+                .map(|arg| enc_inner(arg, arrays, functions, current, counter))
                 .collect::<Result<Vec<_>, _>>()?;
-            let pre = enc_inner(&f.pre, &HashMap::new(), functions, counter)?;
-            let body = enc_inner(&f.body, &HashMap::new(), functions, counter)?;
-            let post = enc_inner(&f.post, &HashMap::new(), functions, counter)?;
+            let pre = enc_inner(&f.pre, &HashMap::new(), functions, current, counter)?;
+            let body = enc_inner(&f.body, &HashMap::new(), functions, current, counter)?;
+            let post = enc_inner(&f.post, &HashMap::new(), functions, current, counter)?;
             let capture = args
                 .iter()
                 .enumerate()
@@ -236,6 +243,9 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     for stmt in &p.statements {
         if let Statement::Let { value, .. } | Statement::Assign { value, .. } = stmt {
             collect_calls(value, &mut reachable);
+        } else if let Statement::Store { index, value, .. } = stmt {
+            collect_calls(index, &mut reachable);
+            collect_calls(value, &mut reachable);
         }
     }
     for f in p.functions.iter().rev() {
@@ -288,7 +298,9 @@ fn collect_calls(e: &Expr, calls: &mut std::collections::HashSet<String>) {
                 collect_calls(arg, calls);
             }
         }
-        Expr::Index(_, index) | Expr::Not(index) => collect_calls(index, calls),
+        Expr::Index(_, index) | Expr::FinalIndex(_, index) | Expr::Not(index) => {
+            collect_calls(index, calls)
+        }
         Expr::Bin(_, a, b) => {
             collect_calls(a, calls);
             collect_calls(b, calls);
@@ -322,34 +334,100 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             ));
         }
     }
-    let pre = enc(&p.pre, &arrays, &p.functions)?;
+    let pre = enc(&p.pre, &arrays, &p.functions, false)?;
     let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
-    let mut local_values: Vec<(String, Encoded, &'static str)> = Vec::new();
+    enum Step {
+        Scalar {
+            name: String,
+            value: Encoded,
+            kind: &'static str,
+        },
+        Store {
+            name: String,
+            origin: String,
+            len: usize,
+            index: Encoded,
+            value: Encoded,
+        },
+    }
+    let mut steps: Vec<Step> = Vec::new();
     for statement in &p.statements {
         if let Statement::Let { name, value, .. } | Statement::Assign { name, value } = statement {
             let encoded = enc(
                 value,
-                &ownership.let_arrays[local_values.len()],
+                &ownership.let_arrays[steps.len()],
                 &p.functions,
+                true,
             )?;
             let kind = if matches!(statement, Statement::Let { .. }) {
                 "local_safety"
             } else {
                 "assignment_safety"
             };
-            local_values.push((name.clone(), encoded, kind));
+            steps.push(Step::Scalar {
+                name: name.clone(),
+                value: encoded,
+                kind,
+            });
+        } else if let Statement::Store { name, index, value } = statement {
+            let aliases = &ownership.let_arrays[steps.len()];
+            let (origin, len) = aliases.get(name).ok_or("unknown array in store")?;
+            steps.push(Step::Store {
+                name: name.clone(),
+                origin: origin.clone(),
+                len: *len,
+                index: enc(index, aliases, &p.functions, true)?,
+                value: enc(value, aliases, &p.functions, true)?,
+            });
         }
     }
     let scope = |expr: &str, count: usize| {
-        local_values[..count]
+        let inner = steps[..count]
             .iter()
+            .enumerate()
             .rev()
-            .fold(expr.to_string(), |inner, (name, value, _)| {
-                format!("(let ((v_s_{name} {})) {inner})", value.value)
+            .fold(expr.to_string(), |inner, (n, step)| match step {
+                Step::Scalar { name, value, .. } => format!("(let ((v_s_{name} {})) {inner})", value.value),
+                Step::Store { origin, len, index, value, .. } => {
+                    let updates = (0..*len).map(|i| {
+                        let symbol = format!("v_c_{}_{}_{}", origin.len(), origin, i);
+                        format!("({symbol} (ite (= __store_idx_{n} {i}) __store_value_{n} {symbol}))")
+                    }).collect::<Vec<_>>().join(" ");
+                    format!("(let ((__store_idx_{n} {}) (__store_value_{n} {})) (let ({updates}) {inner}))", index.value, value.value)
+                }
+            });
+        let initial = p
+            .params
+            .iter()
+            .filter_map(|param| match param.ty {
+                Ty::Array(len) => Some(
+                    (0..len)
+                        .map(|i| {
+                            format!(
+                                "(v_c_{}_{}_{} v_a_{}_{}_{})",
+                                param.name.len(),
+                                param.name,
+                                i,
+                                param.name.len(),
+                                param.name,
+                                i
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
             })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if initial.is_empty() {
+            inner
+        } else {
+            format!("(let ({initial}) {inner})")
+        }
     };
-    let body = enc(&p.body, &ownership.live_arrays, &p.functions)?;
-    let post = enc(&p.post, &arrays, &p.functions)?;
+    let body = enc(&p.body, &ownership.live_arrays, &p.functions, true)?;
+    let post = enc(&p.post, &arrays, &p.functions, false)?;
     let bind = |s: &str| format!("(let ((v_result {})) {})", body.value, s);
     let mut obligations = vec![
         (
@@ -363,14 +441,30 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             "sat",
         ),
     ];
-    for (index, (name, value, kind)) in local_values.iter().enumerate() {
+    for (index, step) in steps.iter().enumerate() {
+        let (name, safety) = match step {
+            Step::Scalar { name, value, kind } => (format!("{kind}:{name}"), value.safe.clone()),
+            Step::Store {
+                name,
+                len,
+                index,
+                value,
+                ..
+            } => (
+                format!("store_safety:{name}"),
+                format!(
+                    "(and {} {} (<= 0 {}) (< {} {}))",
+                    index.safe, value.safe, index.value, index.value, len
+                ),
+            ),
+        };
         obligations.push((
-            format!("{kind}:{name}"),
+            name,
             format!(
                 "(and {} {} {})",
                 pre.safe,
                 pre.value,
-                scope(&format!("(not {})", value.safe), index)
+                scope(&format!("(not {safety})"), index)
             ),
             "unsat",
         ));
@@ -382,7 +476,7 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
                 "(and {} {} {})",
                 pre.safe,
                 pre.value,
-                scope(&format!("(not {})", body.safe), local_values.len())
+                scope(&format!("(not {})", body.safe), steps.len())
             ),
             "unsat",
         ),
@@ -392,8 +486,8 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
                 "(and {} {} {} (not {}))",
                 pre.safe,
                 pre.value,
-                scope(&body.safe, local_values.len()),
-                scope(&bind(&post.safe), local_values.len())
+                scope(&body.safe, steps.len()),
+                scope(&bind(&post.safe), steps.len())
             ),
             "unsat",
         ),
@@ -403,9 +497,9 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
                 "(and {} {} {} {} (not {}))",
                 pre.safe,
                 pre.value,
-                scope(&body.safe, local_values.len()),
-                scope(&bind(&post.safe), local_values.len()),
-                scope(&bind(&post.value), local_values.len())
+                scope(&body.safe, steps.len()),
+                scope(&bind(&post.safe), steps.len()),
+                scope(&bind(&post.value), steps.len())
             ),
             "unsat",
         ),
