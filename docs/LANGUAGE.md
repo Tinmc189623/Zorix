@@ -3,13 +3,14 @@
 本文描述当前实现的有限语言子集，不是完整的系统语言规范。语法使用近似 EBNF；字符串为字面符号，`?` 表示可选，`*` 表示重复。
 
 ```text
-program     = external* helper* "fn" "main" "(" parameters? ")" "->" "u32"
+program     = (external | intrinsic)* helper* "fn" "main" "(" parameters? ")" "->" "u32"
               "requires" "{" expr "}" "ensures" "{" expr "}"
               "{" statement* "return" expr ";" "}" ;
 helper      = "fn" identifier "(" scalar_parameters? ")" "->" "u32"
               "requires" "{" expr "}" "ensures" "{" expr "}"
               "{" "return" expr ";" "}" ;
 external    = "extern" "fn" identifier "(" scalar_parameters? ")" "->" "u32" ";" ;
+intrinsic   = "intrinsic" "fn" identifier "(" scalar_parameters? ")" "->" "u32" ";" ;
 scalar_parameters = identifier ":" "u32" ("," identifier ":" "u32")* ","? ;
 parameters  = parameter ("," parameter)* ","? ;
 parameter   = identifier ":" ("u32" | "[" "u32" ";" length "]") ;
@@ -49,7 +50,7 @@ post_expr   = expr including "final" "(" identifier "[" expr "]" ")" ;
 
 整数除法对非负操作数向下取整；除数为零、取余除数为零、加法或乘法溢出、减法下溢均为错误。默认构建需要在前置条件成立时证明每个局部初始化、函数体及后置条件求值安全；前置条件自身必须对所有入口值安全且至少有一个满足的输入。短路右侧和未选中的 `if` 分支不求值。
 
-`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动、借用和受限堆指针规则见 [OWNERSHIP.md](OWNERSHIP.md)。受限 C ABI 和线程调用仅可在未验证实验模式使用，详见 [FFI](FFI.md) 和 [线程](CONCURRENCY.md) 指南。
+`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动、借用和受限堆指针规则见 [OWNERSHIP.md](OWNERSHIP.md)。受限 C ABI 和线程调用仅可在未验证实验模式使用；x86-64 特权原语还需显式允许，详见 [FFI](FFI.md)、[线程](CONCURRENCY.md) 和 [硬件](HARDWARE.md) 指南。
 
 函数体可顺序声明不可变的 `u32` 或 `bool` 局部变量，例如 `let x: u32 = 3 + 4;`。初始化表达式只能引用先前可用的绑定，不支持重复定义或向前引用；每个初始化表达式都要通过安全检查，即使变量没有被后续使用。局部变量不能用于前置或后置条件；后置条件通过 `result` 描述返回值。
 

@@ -144,7 +144,11 @@ cargo run --locked -- run examples/functions.zx -- 5
 
 `let task = spawn increment(3);` 启动线程，`let value: u32 = join task;` 等待并取得结果。句柄必须且只能等待一次；当前只支持向纯辅助函数传递 `u32` 副本，线程程序也仅可在未验证实验模式运行。可运行 `cargo run --locked -- run examples/threads.zx --experimental`，输出为 `10`。限制和错误语义见 [线程指南](CONCURRENCY.md)。
 
-## 10. 看懂错误并修复
+## 10. x86-64 硬件原语
+
+受限的端口 I/O 和中断标志控制需要 `intrinsic` 声明，以及 `--experimental --allow-privileged`。这些标志不授予操作系统权限，错误操作可能造成设备或系统故障；当前没有裸机目标或中断处理程序。请先阅读 [硬件指南](HARDWARE.md)，其中的示例不会执行特权指令。
+
+## 11. 看懂错误并修复
 
 - `baseline unavailable`：先检查源码路径，再按第 3 节接受契约基线。
 - `contract differs from accepted baseline`：契约已更改；审查变化并明确接受新的基线。

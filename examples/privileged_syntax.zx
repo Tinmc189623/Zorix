@@ -1,0 +1,15 @@
+intrinsic fn io_read8(port: u32) -> u32;
+intrinsic fn io_write8(port: u32, value: u32) -> u32;
+intrinsic fn irq_save_disable() -> u32;
+intrinsic fn irq_restore(state: u32) -> u32;
+
+fn main() -> u32
+requires { true }
+ensures { result == 0 }
+{
+    // All privileged calls are deliberately unreachable in this example.
+    let a: u32 = if false { io_read8(1) } else { 0 };
+    let b: u32 = if false { io_write8(1, 2) } else { 0 };
+    let c: u32 = if false { irq_save_disable() } else { 0 };
+    return if false { irq_restore(0) } else { a + b + c };
+}

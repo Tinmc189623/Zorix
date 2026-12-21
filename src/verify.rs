@@ -233,6 +233,12 @@ impl Solver for Z3Solver {
     }
 }
 pub fn check(p: &Program, backend: &str) -> Result<Outcome, String> {
+    if !p.intrinsics.is_empty() {
+        return Err(
+            "privileged hardware operations are not verified; use explicit experimental mode"
+                .into(),
+        );
+    }
     if !p.externs.is_empty() {
         return Err("external functions are not verified; use explicit experimental mode".into());
     }
@@ -278,6 +284,7 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
         }
         let helper = Program {
             externs: vec![],
+            intrinsics: vec![],
             functions: p.functions[..i].to_vec(),
             params: f.params.clone(),
             pre: f.pre.clone(),

@@ -19,7 +19,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if args.len() == 2 && ["--help", "-h"].contains(&args[1].as_str()) {
-        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [--link-search path] [--link-lib library] [-- program arguments]");
+        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [--allow-privileged] [--link-search path] [--link-lib library] [-- program arguments]");
         return Ok(());
     }
     if args.len() < 3 {
@@ -29,6 +29,18 @@ fn run() -> Result<(), String> {
     let options = cli::parse(action, &args[3..])?;
     let source = fs::read_to_string(&args[2]).map_err(|e| format!("cannot read source: {e}"))?;
     let program = parse(&source)?;
+    if options.allow_privileged && (!options.experimental || program.intrinsics.is_empty()) {
+        return Err(
+            "--allow-privileged requires --experimental and privileged intrinsic declarations"
+                .into(),
+        );
+    }
+    if ["build", "run"].contains(&action)
+        && !program.intrinsics.is_empty()
+        && (!options.experimental || !options.allow_privileged)
+    {
+        return Err("privileged intrinsics require --experimental and --allow-privileged".into());
+    }
     if (!options.link_libs.is_empty() || !options.link_search.is_empty())
         && (!options.experimental || program.externs.is_empty())
     {
@@ -127,7 +139,7 @@ fn run() -> Result<(), String> {
                     "execution is unverified"
                 },
                 None,
-                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v7", "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v8", "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "privileged_intrinsics":if program.intrinsics.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

@@ -54,6 +54,111 @@ fn solver_available() -> bool {
 }
 const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn privileged_intrinsics_are_opt_in_and_compile_without_executing_instructions() {
+    let source = "intrinsic fn io_read8(port: u32) -> u32; intrinsic fn io_write8(port: u32, value: u32) -> u32; intrinsic fn irq_save_disable() -> u32; intrinsic fn irq_restore(state: u32) -> u32; fn main() -> u32 requires { true } ensures { result == 0 } { let a: u32 = if false { io_read8(1) } else { 0 }; let b: u32 = if false { io_write8(1, 2) } else { 0 }; let c: u32 = if false { irq_save_disable() } else { 0 }; return if false { irq_restore(0) } else { a + b + c }; }";
+    let c = Case::new(source);
+    c.accept();
+    for backend in ["z3", "native"] {
+        let (ok, out) = c.run(&["check", "main.zx", "--verifier", backend]);
+        assert!(
+            !ok && out.contains("privileged hardware operations are not verified"),
+            "{out}"
+        );
+    }
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(!ok && out.contains("--allow-privileged"), "{out}");
+    let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--allow-privileged"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "experimental_unverified");
+    assert_eq!(report["details"]["privileged_intrinsics"], "unverified");
+    assert_eq!(report["details"]["execution"]["stdout"], "0\n");
+    assert!(report["details"]["execution"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("PRIVILEGED"));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn privileged_intrinsics_compile_reachable_paths_without_running_them() {
+    let source = "intrinsic fn io_read8(port: u32) -> u32; intrinsic fn io_write8(port: u32, value: u32) -> u32; intrinsic fn irq_save_disable() -> u32; intrinsic fn irq_restore(state: u32) -> u32; fn main(n: u32) -> u32 requires { true } ensures { true } { let a: u32 = if n == 0 { io_read8(1) } else { 0 }; let b: u32 = if n == 1 { io_write8(1, 2) } else { 0 }; let c: u32 = if n == 2 { irq_save_disable() } else { 0 }; return if n == 3 { irq_restore(0) } else { a + b + c }; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--allow-privileged",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(
+        ok && out.contains("experimental_unverified") && c.dir.join("program.exe").exists(),
+        "{out}"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn privileged_intrinsics_reject_invalid_values_before_hardware_access() {
+    for (call, expected) in [
+        ("io_read8(65536)", "I/O port exceeds u16"),
+        ("io_write8(1, 256)", "I/O value exceeds u8"),
+        ("irq_restore(2)", "interrupt state must be 0 or 1"),
+    ] {
+        let declarations = "intrinsic fn io_read8(port: u32) -> u32; intrinsic fn io_write8(port: u32, value: u32) -> u32; intrinsic fn irq_restore(state: u32) -> u32;";
+        let c = Case::new(&format!("{declarations} fn main() -> u32 requires {{ true }} ensures {{ true }} {{ return {call}; }}"));
+        c.accept();
+        let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--allow-privileged"]);
+        assert!(
+            !ok && out.contains("execution_failed") && out.contains(expected),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn privileged_intrinsics_reject_invalid_declarations_flags_and_threads() {
+    for source in [
+        "intrinsic fn io_read8() -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+        "intrinsic fn unknown_device() -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+        "intrinsic fn io_read8(p: bool) -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+        "intrinsic fn irq_save_disable() -> u32; fn main() -> u32 requires { true } ensures { true } { let t = spawn irq_save_disable(); let x: u32 = join t; return x; }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "{source}");
+    }
+    let c = Case::new("fn main() -> u32 requires { true } ensures { true } { return 0; }");
+    let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--allow-privileged"]);
+    assert!(
+        !ok && out.contains("requires --experimental and privileged"),
+        "{out}"
+    );
+}
+
+#[test]
+fn privileged_intrinsic_declarations_are_locked_by_baseline() {
+    let source = "intrinsic fn io_read8(p: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }";
+    let c = Case::new(source);
+    c.accept();
+    fs::write(
+        c.dir.join("main.zx"),
+        source.replace("io_read8", "irq_restore"),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("contract differs"), "{out}");
+}
+
 #[test]
 fn ffi_links_and_executes_a_real_c_abi_library_only_in_experimental_mode() {
     let c = Case::new("extern fn zorix_ffi_add(a: u32, b: u32) -> u32; fn main() -> u32 requires { true } ensures { result == 7 } { return zorix_ffi_add(3, 4); }");
@@ -238,10 +343,7 @@ fn threads_reject_unjoined_duplicate_invalid_and_external_handles() {
     }
     let external = Case::new("extern fn f() -> u32; fn main() -> u32 requires { true } ensures { true } { let t = spawn f(); let x: u32 = join t; return x; }");
     let (ok, out) = external.run(&["ast", "main.zx"]);
-    assert!(
-        !ok && out.contains("concurrency with external declarations"),
-        "{out}"
-    );
+    assert!(!ok && out.contains("concurrency with external"), "{out}");
 }
 
 #[test]
@@ -437,7 +539,7 @@ fn heap_raw_pointer_is_verified_compiled_and_executed() {
     let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
     assert!(ok, "{out}");
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["details"]["semantics"], "zorix.subset.v7");
+    assert_eq!(report["details"]["semantics"], "zorix.subset.v8");
     assert_eq!(
         report["details"]["ownership_model"],
         "affine-array-heap-raw-v5"

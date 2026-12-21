@@ -182,8 +182,10 @@ pub fn parse(s: &str) -> Result<Program, String> {
     };
     let mut functions = Vec::new();
     let mut externs = Vec::new();
+    let mut intrinsics = Vec::new();
     let mut signatures = HashMap::new();
-    while p.eat("extern") {
+    while p.peek() == "extern" || p.peek() == "intrinsic" {
+        let privileged = p.take() == "intrinsic";
         p.need("fn")?;
         let name = p.ident()?;
         if reserved(&name) || signatures.contains_key(&name) {
@@ -219,8 +221,23 @@ pub fn parse(s: &str) -> Result<Program, String> {
         p.need("->")?;
         p.need("u32")?;
         p.need(";")?;
+        if privileged {
+            let arity = match name.as_str() {
+                "io_read8" | "irq_restore" => 1,
+                "io_write8" => 2,
+                "irq_save_disable" => 0,
+                _ => return Err(format!("unsupported intrinsic {name}")),
+            };
+            if params.len() != arity {
+                return Err(format!("incorrect intrinsic signature for {name}"));
+            }
+        }
         signatures.insert(name.clone(), params.len());
-        externs.push(ExternalFunction { name, params });
+        if privileged {
+            intrinsics.push(ExternalFunction { name, params });
+        } else {
+            externs.push(ExternalFunction { name, params });
+        }
         if externs.len() > 32 {
             return Err("at most 32 external functions are supported".into());
         }
@@ -307,9 +324,33 @@ pub fn parse(s: &str) -> Result<Program, String> {
         loop {
             let name = p.ident()?;
             if [
-                "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw", "alloc", "free", "extern", "spawn", "join",
+                "result",
+                "true",
+                "false",
+                "if",
+                "else",
+                "fn",
+                "main",
+                "requires",
+                "ensures",
+                "return",
+                "u32",
+                "bool",
+                "let",
+                "move",
+                "borrow",
+                "end",
+                "mut",
+                "repeat",
+                "final",
+                "heap",
+                "raw",
+                "alloc",
+                "free",
+                "extern",
+                "spawn",
+                "join",
+                "intrinsic",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -389,9 +430,33 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let mutable = p.eat("mut");
             let to = p.ident()?;
             if [
-                "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw", "alloc", "free", "extern", "spawn", "join",
+                "result",
+                "true",
+                "false",
+                "if",
+                "else",
+                "fn",
+                "main",
+                "requires",
+                "ensures",
+                "return",
+                "u32",
+                "bool",
+                "let",
+                "move",
+                "borrow",
+                "end",
+                "mut",
+                "repeat",
+                "final",
+                "heap",
+                "raw",
+                "alloc",
+                "free",
+                "extern",
+                "spawn",
+                "join",
+                "intrinsic",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -486,12 +551,12 @@ pub fn parse(s: &str) -> Result<Program, String> {
         return Err("requires must be boolean".into());
     }
     let ownership = crate::ownership::analyze(&params, &statements)?;
-    if !externs.is_empty()
+    if (!externs.is_empty() || !intrinsics.is_empty())
         && statements
             .iter()
             .any(|s| matches!(s, Statement::Spawn { .. }))
     {
-        return Err("concurrency with external declarations is unsupported".into());
+        return Err("concurrency with external or privileged declarations is unsupported".into());
     }
     let mut body_env = env.clone();
     let mut mutable_locals = std::collections::HashSet::new();
@@ -580,6 +645,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
     }
     Ok(Program {
         externs,
+        intrinsics,
         functions,
         params,
         pre,
@@ -604,9 +670,33 @@ fn contains_call(e: &Expr) -> bool {
 fn reserved(name: &str) -> bool {
     name.starts_with("__")
         || [
-            "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
-            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final", "heap", "raw",
-            "alloc", "free", "extern", "spawn", "join",
+            "result",
+            "true",
+            "false",
+            "if",
+            "else",
+            "fn",
+            "main",
+            "requires",
+            "ensures",
+            "return",
+            "u32",
+            "bool",
+            "let",
+            "move",
+            "borrow",
+            "end",
+            "mut",
+            "repeat",
+            "final",
+            "heap",
+            "raw",
+            "alloc",
+            "free",
+            "extern",
+            "spawn",
+            "join",
+            "intrinsic",
         ]
         .contains(&name)
 }
