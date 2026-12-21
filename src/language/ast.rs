@@ -33,6 +33,14 @@ pub struct Function {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Statement {
+    Heap {
+        from: String,
+        to: String,
+    },
+    Raw {
+        from: String,
+        to: String,
+    },
     Move {
         from: String,
         to: String,

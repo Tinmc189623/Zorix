@@ -1,4 +1,4 @@
-//! Affine ownership for the prototype's fixed-size array parameters.
+//! Affine ownership for fixed-size arrays and restricted heap pointers.
 use crate::language::{Expr, Param, Statement, Ty};
 use std::collections::{HashMap, HashSet};
 
@@ -7,11 +7,13 @@ enum Kind {
     Owner { loans: usize, exclusive: bool },
     Shared { owner: String },
     Mutable { owner: String },
+    Raw { owner: String },
 }
 #[derive(Clone)]
 struct Binding {
     origin: String,
     length: usize,
+    heap: bool,
     live: bool,
     kind: Kind,
 }
@@ -33,6 +35,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 Binding {
                     origin: param.name.clone(),
                     length,
+                    heap: false,
                     live: true,
                     kind: Kind::Owner {
                         loans: 0,
@@ -68,7 +71,8 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         loans: 0,
                         exclusive: false,
                     }
-                    | Kind::Mutable { .. } => {}
+                    | Kind::Mutable { .. }
+                    | Kind::Raw { .. } => {}
                     Kind::Owner { .. } => {
                         return Err(format!(
                             "ownership: cannot write {name} while a borrow is active"
@@ -85,6 +89,8 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 let_arrays.push(live_arrays(&bindings));
             }
             Statement::Move { from, to }
+            | Statement::Heap { from, to }
+            | Statement::Raw { from, to }
             | Statement::Borrow { from, to }
             | Statement::BorrowMut { from, to } => {
                 if !names.insert(to.clone()) {
@@ -99,7 +105,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 }
                 let (loans, exclusive) = match source.kind {
                     Kind::Owner { loans, exclusive } => (loans, exclusive),
-                    Kind::Shared { .. } | Kind::Mutable { .. } => {
+                    Kind::Shared { .. } | Kind::Mutable { .. } | Kind::Raw { .. } => {
                         return Err(format!("ownership: {from} is a borrow, not an owner"))
                     }
                 };
@@ -108,8 +114,16 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         "ownership: cannot use {from} while a mutable borrow is active"
                     ));
                 }
+                if matches!(statement, Statement::Raw { .. }) && !source.heap {
+                    return Err(format!(
+                        "ownership: raw pointer requires a heap owner: {from}"
+                    ));
+                }
+                if matches!(statement, Statement::Heap { .. }) && source.heap {
+                    return Err(format!("ownership: {from} is already heap allocated"));
+                }
                 match statement {
-                    Statement::Move { .. } => {
+                    Statement::Move { .. } | Statement::Heap { .. } => {
                         if loans != 0 {
                             return Err(format!(
                                 "ownership: cannot move {from} while shared borrows are active"
@@ -123,6 +137,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                                     loans: 0,
                                     exclusive: false,
                                 },
+                                heap: source.heap || matches!(statement, Statement::Heap { .. }),
                                 ..source
                             },
                         );
@@ -142,7 +157,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                             },
                         );
                     }
-                    Statement::BorrowMut { .. } => {
+                    Statement::BorrowMut { .. } | Statement::Raw { .. } => {
                         if loans != 0 {
                             return Err(format!("ownership: cannot mutably borrow {from} while shared borrows are active"));
                         }
@@ -153,8 +168,14 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         bindings.insert(
                             to.clone(),
                             Binding {
-                                kind: Kind::Mutable {
-                                    owner: from.clone(),
+                                kind: if matches!(statement, Statement::Raw { .. }) {
+                                    Kind::Raw {
+                                        owner: from.clone(),
+                                    }
+                                } else {
+                                    Kind::Mutable {
+                                        owner: from.clone(),
+                                    }
                                 },
                                 ..source
                             },
@@ -178,7 +199,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 }
                 let (owner, mutable) = match binding.kind {
                     Kind::Shared { owner } => (owner, false),
-                    Kind::Mutable { owner } => (owner, true),
+                    Kind::Mutable { owner } | Kind::Raw { owner } => (owner, true),
                     Kind::Owner { .. } => return Err(format!("ownership: {name} is not a borrow")),
                 };
                 bindings.get_mut(name).expect("known binding").live = false;

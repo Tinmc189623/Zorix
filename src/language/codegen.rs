@@ -1,50 +1,68 @@
 use super::ast::*;
 
 fn rust_expr(e: &Expr) -> String {
+    rust_expr_with_raw(e, &std::collections::HashSet::new())
+}
+fn rust_expr_with_raw(e: &Expr, raw: &std::collections::HashSet<String>) -> String {
     match e {
         Expr::Num(n) => format!("{n}u32"),
         Expr::Bool(b) => b.to_string(),
-        Expr::Not(inner) => format!("(!{})", rust_expr(inner)),
+        Expr::Not(inner) => format!("(!{})", rust_expr_with_raw(inner, raw)),
         Expr::Var(s) => format!("v_{s}"),
-        Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr(i)),
-        Expr::FinalIndex(s, i) => format!("__zorix_final_{s}[({}) as usize]", rust_expr(i)),
+        Expr::Index(s, i) if raw.contains(s) => format!(
+            "unsafe {{ (&*v_{s})[({}) as usize] }}",
+            rust_expr_with_raw(i, raw)
+        ),
+        Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr_with_raw(i, raw)),
+        Expr::FinalIndex(s, i) => format!(
+            "__zorix_final_{s}[({}) as usize]",
+            rust_expr_with_raw(i, raw)
+        ),
         Expr::Bin(op, a, b) => match op.as_str() {
             "+" => format!(
                 "({}).checked_add({}).expect(\"u32 overflow\")",
-                rust_expr(a),
-                rust_expr(b)
+                rust_expr_with_raw(a, raw),
+                rust_expr_with_raw(b, raw)
             ),
             "-" => format!(
                 "({}).checked_sub({}).expect(\"u32 underflow\")",
-                rust_expr(a),
-                rust_expr(b)
+                rust_expr_with_raw(a, raw),
+                rust_expr_with_raw(b, raw)
             ),
             "*" => format!(
                 "({}).checked_mul({}).expect(\"u32 overflow\")",
-                rust_expr(a),
-                rust_expr(b)
+                rust_expr_with_raw(a, raw),
+                rust_expr_with_raw(b, raw)
             ),
             "/" => format!(
                 "({}).checked_div({}).expect(\"division by zero\")",
-                rust_expr(a),
-                rust_expr(b)
+                rust_expr_with_raw(a, raw),
+                rust_expr_with_raw(b, raw)
             ),
             "%" => format!(
                 "({}).checked_rem({}).expect(\"remainder by zero\")",
-                rust_expr(a),
-                rust_expr(b)
+                rust_expr_with_raw(a, raw),
+                rust_expr_with_raw(b, raw)
             ),
-            _ => format!("({} {} {})", rust_expr(a), op, rust_expr(b)),
+            _ => format!(
+                "({} {} {})",
+                rust_expr_with_raw(a, raw),
+                op,
+                rust_expr_with_raw(b, raw)
+            ),
         },
         Expr::If(c, a, b) => format!(
             "(if {} {{ {} }} else {{ {} }})",
-            rust_expr(c),
-            rust_expr(a),
-            rust_expr(b)
+            rust_expr_with_raw(c, raw),
+            rust_expr_with_raw(a, raw),
+            rust_expr_with_raw(b, raw)
         ),
         Expr::Call(name, args) => format!(
             "z_fn_{name}({})",
-            args.iter().map(rust_expr).collect::<Vec<_>>().join(", ")
+            args.iter()
+                .map(|e| rust_expr_with_raw(e, raw))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
@@ -83,8 +101,36 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
             ));
         }
     }
+    let mut raw = std::collections::HashSet::new();
+    let mut lengths: std::collections::HashMap<String, usize> = p
+        .params
+        .iter()
+        .filter_map(|param| match param.ty {
+            Ty::Array(n) => Some((param.name.clone(), n)),
+            _ => None,
+        })
+        .collect();
     for (statement_index, stmt) in p.statements.iter().enumerate() {
+        if let Statement::Heap { from, to }
+        | Statement::Raw { from, to }
+        | Statement::Move { from, to }
+        | Statement::Borrow { from, to }
+        | Statement::BorrowMut { from, to } = stmt
+        {
+            let length = *lengths.get(from).ok_or("missing array length")?;
+            lengths.insert(to.clone(), length);
+        }
         match stmt {
+            Statement::Heap { from, to } => {
+                out.push_str(&format!(" let mut v_{to} = Box::new(v_{from});\n"))
+            }
+            Statement::Raw { from, to } => {
+                raw.insert(to.clone());
+                let length = lengths[to];
+                out.push_str(&format!(
+                    " let v_{to}: *mut [u32; {length}] = &mut *v_{from};\n"
+                ));
+            }
             Statement::Move { from, to } => out.push_str(&format!(" let mut v_{to} = v_{from};\n")),
             Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
             Statement::BorrowMut { from, to } => {
@@ -105,18 +151,27 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
                 let binding = if *mutable { "mut " } else { "" };
                 out.push_str(&format!(
                     " let {binding}v_{name}: {ty} = {};\n",
-                    rust_expr(value)
+                    rust_expr_with_raw(value, &raw)
                 ));
             }
-            Statement::Assign { name, value } => {
-                out.push_str(&format!(" v_{name} = {};\n", rust_expr(value)))
-            }
+            Statement::Assign { name, value } => out.push_str(&format!(
+                " v_{name} = {};\n",
+                rust_expr_with_raw(value, &raw)
+            )),
             Statement::Store { name, index, value } => {
-                out.push_str(&format!(" let __zorix_index_{statement_index} = {};\n let __zorix_value_{statement_index} = {};\n v_{name}[__zorix_index_{statement_index} as usize] = __zorix_value_{statement_index};\n", rust_expr(index), rust_expr(value)));
+                let target = if raw.contains(name) {
+                    format!("unsafe {{ (&mut *v_{name})[__zorix_index_{statement_index} as usize] = __zorix_value_{statement_index}; }}")
+                } else {
+                    format!("v_{name}[__zorix_index_{statement_index} as usize] = __zorix_value_{statement_index};")
+                };
+                out.push_str(&format!(" let __zorix_index_{statement_index} = {};\n let __zorix_value_{statement_index} = {};\n {target}\n", rust_expr_with_raw(index, &raw), rust_expr_with_raw(value, &raw)));
             }
         }
     }
-    out.push_str(&format!(" let v_result = {};\n", rust_expr(&p.body)));
+    out.push_str(&format!(
+        " let v_result = {};\n",
+        rust_expr_with_raw(&p.body, &raw)
+    ));
     for param in &p.params {
         if matches!(param.ty, Ty::Array(_)) {
             let owner = ownership

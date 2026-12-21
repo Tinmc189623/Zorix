@@ -12,7 +12,7 @@ helper      = "fn" identifier "(" scalar_parameters? ")" "->" "u32"
 scalar_parameters = identifier ":" "u32" ("," identifier ":" "u32")* ","? ;
 parameters  = parameter ("," parameter)* ","? ;
 parameter   = identifier ":" ("u32" | "[" "u32" ";" length "]") ;
-statement   = "let" identifier "=" ("move" | "borrow") identifier ";"
+statement   = "let" identifier "=" ("move" | "borrow" | "heap" | "raw") identifier ";"
             | "let" identifier "=" "borrow" "mut" identifier ";"
             | "let" "mut"? identifier ":" ("u32" | "bool") "=" expr ";"
             | identifier "=" expr ";"
@@ -44,7 +44,7 @@ post_expr   = expr including "final" "(" identifier "[" expr "]" ")" ;
 
 整数除法对非负操作数向下取整；除数为零、取余除数为零、加法或乘法溢出、减法下溢均为错误。默认构建需要在前置条件成立时证明每个局部初始化、函数体及后置条件求值安全；前置条件自身必须对所有入口值安全且至少有一个满足的输入。短路右侧和未选中的 `if` 分支不求值。
 
-`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动和借用规则见 [OWNERSHIP.md](OWNERSHIP.md)。堆、原始指针、FFI 和并发目前均未实现。
+`requires`、`ensures` 均为布尔表达式。`if` 条件为布尔值，两分支类型相同。表达式中的所有权使用也受检查；移动、借用和受限堆指针规则见 [OWNERSHIP.md](OWNERSHIP.md)。FFI 和并发尚未实现。
 
 函数体可顺序声明不可变的 `u32` 或 `bool` 局部变量，例如 `let x: u32 = 3 + 4;`。初始化表达式只能引用先前可用的绑定，不支持重复定义或向前引用；每个初始化表达式都要通过安全检查，即使变量没有被后续使用。局部变量不能用于前置或后置条件；后置条件通过 `result` 描述返回值。
 
@@ -56,7 +56,13 @@ post_expr   = expr including "final" "(" identifier "[" expr "]" ")" ;
 
 `a[i] = value;` 更新定长数组中的一个 `u32` 元素。索引和值在写入前按顺序求值，允许读取写入前的数组状态；两者均必须安全，且索引必须在范围内。只有没有活动借用的所有者，或其有效独占借用可以写入。共享借用、已结束借用、已移动的所有者以及借用期间的所有者都不可写；这些规则在实验模式下也会检查。
 
-入口函数的 `ensures` 中，`a[i]` 仍表示入口快照；`final(a[i])` 表示所有写入后的出口状态，`a` 必须是入口数组参数，即使所有权已移动。两种索引都需通过边界和求值安全检查；`final` 仅可出现在入口函数的后置条件中，不能用于函数体或前置条件。示例见 [array_write.zx](../examples/array_write.zx)。该模型只覆盖定长数组，不涵盖堆或一般指针。
+入口函数的 `ensures` 中，`a[i]` 仍表示入口快照；`final(a[i])` 表示所有写入后的出口状态，`a` 必须是入口数组参数，即使所有权已移动或转移至堆。两种索引都需通过边界和求值安全检查；`final` 仅可出现在入口函数的后置条件中，不能用于函数体或前置条件。示例见 [array_write.zx](../examples/array_write.zx)。该模型只覆盖定长数组和下述受限堆指针，不涵盖一般指针。
+
+## 堆内存与受限原始指针
+
+`let h = heap a;` 消耗一个尚未分配到堆上的数组所有者，把其值转移到 Rust 后端生成的 `Box<[u32; N]>`。`let p = raw h;` 从堆所有者创建独占原始指针；`p[i]` 和 `p[i] = value;` 沿用数组读写语义和边界证明，`end p;` 结束该指针的使用。指针有效期间不得访问、移动或再次借用所有者，指针不能逃逸或再次借用。示例见 [heap_pointer.zx](../examples/heap_pointer.zx)。
+
+只支持由入口定长数组转移得到的堆对象；不支持任意指针构造、地址运算、指针比较、手动释放、动态尺寸或跨函数传递。对象在函数结束时由 Rust 释放。分配失败和运行时内存耗尽不在证明范围内。原始指针的安全性依赖所有权分析及生成代码正确；`native` 验证器不支持这些语句，默认拒绝，实验模式依然检查所有权并标记未验证。
 
 ## 用户定义函数
 

@@ -1,0 +1,10 @@
+fn main(i: u32, a: [u32; 3]) -> u32
+requires { i < 3 && a[i] < 4294967295 }
+ensures { result == a[i] + 1 && final(a[i]) == result }
+{
+    let h = heap a;
+    let p = raw h;
+    p[i] = p[i] + 1;
+    end p;
+    return h[i];
+}

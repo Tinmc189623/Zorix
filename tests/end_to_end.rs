@@ -55,6 +55,109 @@ fn solver_available() -> bool {
 const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
 
 #[test]
+fn heap_raw_pointer_is_verified_compiled_and_executed() {
+    let source = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 && a[i] < 4294967295 } ensures { result == a[i] + 1 && final(a[i]) == result } { let h = heap a; let p = raw h; p[i] = p[i] + 1; end p; let h2 = move h; return h2[i]; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["details"]["semantics"], "zorix.subset.v5");
+    assert_eq!(
+        report["details"]["ownership_model"],
+        "affine-array-heap-raw-v4"
+    );
+    assert_eq!(report["details"]["machine_code_verified"], false);
+    let output = Command::new(c.dir.join("program.exe"))
+        .args(["1", "7", "8", "9"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "9");
+}
+
+#[test]
+fn heap_and_pointer_invalid_ownership_is_rejected_even_in_experimental_mode() {
+    for statements in [
+        "let p = raw a; return p[0];",
+        "let h = heap a; return a[0];",
+        "let h = heap a; let p = raw h; return h[0];",
+        "let h = heap a; let p = raw h; let h2 = move h; return p[0];",
+        "let h = heap a; let p = raw h; end p; return p[0];",
+        "let h = heap a; let r = borrow h; let p = raw h; return p[0];",
+        "let h = heap a; let p = raw h; let q = raw h; return q[0];",
+        "let h = heap a; let h2 = heap h; return h2[0];",
+    ] {
+        let c = Case::new(&format!(
+            "fn main(a: [u32; 2]) -> u32 requires {{ true }} ensures {{ true }} {{ {statements} }}"
+        ));
+        let (ok, out) = c.run(&[
+            "build",
+            "main.zx",
+            "--experimental",
+            "--output",
+            "program.exe",
+        ]);
+        assert!(!ok && out.contains("ownership:"), "{statements}: {out}");
+        assert!(!c.dir.join("program.exe").exists());
+    }
+}
+
+#[test]
+fn heap_pointer_bounds_and_contract_fail_closed() {
+    for (requires, ensures, expected) in [
+        ("true", "true", "store_safety"),
+        ("i < 2", "result == a[i]", "postcondition"),
+    ] {
+        let source = format!("fn main(i: u32, a: [u32; 2]) -> u32 requires {{ {requires} }} ensures {{ {ensures} }} {{ let h = heap a; let p = raw h; p[i] = 0; return p[i]; }}");
+        let c = Case::new(&source);
+        c.accept();
+        let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
+        assert!(!ok && out.contains(expected), "{out}");
+        assert!(!c.dir.join("program.exe").exists());
+    }
+}
+
+#[test]
+fn heap_allows_sequential_loans_and_pointer_recreation() {
+    let source = "fn main(a: [u32; 2]) -> u32 requires { true } ensures { result == 5 && final(a[0]) == 5 } { let h = heap a; let b = borrow mut h; b[0] = 4; end b; let h2 = move h; let p = raw h2; p[0] = p[0] + 1; end p; let q = raw h2; let value: u32 = if q[0] == 5 { q[0] } else { 0 }; end q; return value; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx", "--", "1", "2"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["details"]["execution"]["stdout"], "5\n");
+}
+
+#[test]
+fn heap_pointer_rejects_unavailable_verifiers() {
+    let c = Case::new("fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { let h = heap a; let p = raw h; return p[0]; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(!ok && out.contains("unverified"), "{out}");
+    let output = Command::new(&c.exe)
+        .current_dir(&c.dir)
+        .env("ZORIX_Z3", c.dir.join("missing-z3"))
+        .args(["build", "main.zx", "--output", "program.exe"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("cannot start Z3"));
+    assert!(!c.dir.join("program.exe").exists());
+}
+
+#[test]
 fn rejects_invalid_program_and_missing_baseline() {
     let c = Case::new(GOOD);
     let (ok, out) = c.run(&["check", "main.zx"]);
