@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 enum Kind {
-    Owner { loans: usize },
+    Owner { loans: usize, exclusive: bool },
     Shared { owner: String },
+    Mutable { owner: String },
 }
 #[derive(Clone)]
 struct Binding {
@@ -32,7 +33,10 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                     origin: param.name.clone(),
                     length,
                     live: true,
-                    kind: Kind::Owner { loans: 0 },
+                    kind: Kind::Owner {
+                        loans: 0,
+                        exclusive: false,
+                    },
                 },
             );
         }
@@ -47,7 +51,13 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 let_arrays.push(live_arrays(&bindings));
                 names.insert(name.clone());
             }
-            Statement::Move { from, to } | Statement::Borrow { from, to } => {
+            Statement::Assign { value, .. } => {
+                check_bindings_uses(value, &bindings)?;
+                let_arrays.push(live_arrays(&bindings));
+            }
+            Statement::Move { from, to }
+            | Statement::Borrow { from, to }
+            | Statement::BorrowMut { from, to } => {
                 if !names.insert(to.clone()) {
                     return Err(format!("ownership: duplicate binding {to}"));
                 }
@@ -58,12 +68,17 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 if !source.live {
                     return Err(format!("ownership: {from} is no longer live"));
                 }
-                let loans = match source.kind {
-                    Kind::Owner { loans } => loans,
-                    Kind::Shared { .. } => {
+                let (loans, exclusive) = match source.kind {
+                    Kind::Owner { loans, exclusive } => (loans, exclusive),
+                    Kind::Shared { .. } | Kind::Mutable { .. } => {
                         return Err(format!("ownership: {from} is a borrow, not an owner"))
                     }
                 };
+                if exclusive {
+                    return Err(format!(
+                        "ownership: cannot use {from} while a mutable borrow is active"
+                    ));
+                }
                 match statement {
                     Statement::Move { .. } => {
                         if loans != 0 {
@@ -75,14 +90,19 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         bindings.insert(
                             to.clone(),
                             Binding {
-                                kind: Kind::Owner { loans: 0 },
+                                kind: Kind::Owner {
+                                    loans: 0,
+                                    exclusive: false,
+                                },
                                 ..source
                             },
                         );
                     }
                     Statement::Borrow { .. } => {
-                        bindings.get_mut(from).expect("known binding").kind =
-                            Kind::Owner { loans: loans + 1 };
+                        bindings.get_mut(from).expect("known binding").kind = Kind::Owner {
+                            loans: loans + 1,
+                            exclusive: false,
+                        };
                         bindings.insert(
                             to.clone(),
                             Binding {
@@ -93,7 +113,27 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                             },
                         );
                     }
-                    Statement::End { .. } | Statement::Let { .. } => unreachable!(),
+                    Statement::BorrowMut { .. } => {
+                        if loans != 0 {
+                            return Err(format!("ownership: cannot mutably borrow {from} while shared borrows are active"));
+                        }
+                        bindings.get_mut(from).expect("known binding").kind = Kind::Owner {
+                            loans: 0,
+                            exclusive: true,
+                        };
+                        bindings.insert(
+                            to.clone(),
+                            Binding {
+                                kind: Kind::Mutable {
+                                    owner: from.clone(),
+                                },
+                                ..source
+                            },
+                        );
+                    }
+                    Statement::End { .. } | Statement::Let { .. } | Statement::Assign { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             Statement::End { name } => {
@@ -104,8 +144,9 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 if !binding.live {
                     return Err(format!("ownership: borrow {name} has ended"));
                 }
-                let owner = match binding.kind {
-                    Kind::Shared { owner } => owner,
+                let (owner, mutable) = match binding.kind {
+                    Kind::Shared { owner } => (owner, false),
+                    Kind::Mutable { owner } => (owner, true),
                     Kind::Owner { .. } => return Err(format!("ownership: {name} is not a borrow")),
                 };
                 bindings.get_mut(name).expect("known binding").live = false;
@@ -113,7 +154,13 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                     .get_mut(&owner)
                     .ok_or("ownership: internal missing owner")?;
                 match &mut owner_binding.kind {
-                    Kind::Owner { loans } if *loans > 0 => *loans -= 1,
+                    Kind::Owner { loans, exclusive } if !mutable && *loans > 0 && !*exclusive => {
+                        *loans -= 1
+                    }
+                    Kind::Owner {
+                        loans: 0,
+                        exclusive,
+                    } if mutable && *exclusive => *exclusive = false,
                     _ => return Err("ownership: internal loan mismatch".into()),
                 }
             }
@@ -145,6 +192,17 @@ fn check_bindings_uses(expr: &Expr, bindings: &HashMap<String, Binding>) -> Resu
             if let Some(binding) = bindings.get(name) {
                 if !binding.live {
                     return Err(format!("ownership: use of moved or ended binding {name}"));
+                }
+                if matches!(
+                    binding.kind,
+                    Kind::Owner {
+                        exclusive: true,
+                        ..
+                    }
+                ) {
+                    return Err(format!(
+                        "ownership: cannot use {name} while a mutable borrow is active"
+                    ));
                 }
             }
             check_bindings_uses(index, bindings)

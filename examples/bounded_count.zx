@@ -1,0 +1,11 @@
+fn main(start: u32, data: [u32; 2]) -> u32
+requires { start <= 4_294_967_292 }
+ensures { result == start + 3 }
+{
+    let view = borrow mut data;
+    let unused: u32 = view[0];
+    end view;
+    let mut value: u32 = start;
+    repeat 3 { value = value + 1; }
+    return value;
+}

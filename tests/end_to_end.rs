@@ -406,6 +406,113 @@ fn native_and_z3_agree_on_closed_programs() {
         assert_eq!(native, expected, "{native_out}"); assert_eq!(z3, expected, "{z3_out}");
     }
 }
+
+#[test]
+fn mutable_scalars_and_bounded_repeat_are_verified_and_execute() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new("fn main(x: u32) -> u32 requires { x <= 4294967292 } ensures { result == x + 3 } { let mut n: u32 = x; repeat 3 { n = n + 1; } return n; }");
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "repeat.exe"]);
+    assert!(ok && out.contains("assignment_safety:n"), "{out}");
+    let output = Command::new(c.dir.join("repeat.exe"))
+        .arg("4")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+}
+
+#[test]
+fn repeated_assignments_reject_intermediate_errors() {
+    assert!(solver_available(), "Z3 required");
+    for source in [
+        "fn main(x: u32) -> u32 requires { x == 4294967294 } ensures { true } { let mut n: u32 = x; repeat 2 { n = n + 1; } return 0; }",
+        "fn main(x: u32) -> u32 requires { true } ensures { true } { let mut n: u32 = 0; n = 1 / x; n = 0; return n; }",
+    ] {
+        let c = Case::new(source); c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(!ok && out.contains("assignment_safety:n"), "{out}");
+    }
+}
+
+#[test]
+fn rejects_invalid_assignment_and_repeat_forms() {
+    for source in [
+        "fn main() -> u32 requires { true } ensures { true } { let x: u32 = 0; x = 1; return x; }",
+        "fn main(x: u32) -> u32 requires { true } ensures { true } { x = 1; return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { let mut x: u32 = 0; x = true; return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { let mut x: u32 = 0; repeat 0 { x = 1; } return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { let mut x: u32 = 0; repeat 33 { x = 1; } return x; }",
+        "fn main() -> u32 requires { true } ensures { true } { repeat 1 { x = 1; } return 0; }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "accepted {source}");
+        assert!(!c.run(&["check", "main.zx", "--experimental"]).0, "accepted experimentally {source}");
+    }
+}
+
+#[test]
+fn mutable_closed_program_has_matching_verification_backends() {
+    assert!(solver_available(), "Z3 required");
+    for (body, expected) in [
+        (
+            "let mut x: u32 = 0; repeat 3 { x = x + 1; } return x;",
+            true,
+        ),
+        (
+            "let mut x: u32 = 4294967294; repeat 2 { x = x + 1; } return 3;",
+            false,
+        ),
+    ] {
+        let c = Case::new(&format!(
+            "fn main() -> u32 requires {{ true }} ensures {{ result == 3 }} {{ {body} }}"
+        ));
+        c.accept();
+        for backend in ["native", "z3"] {
+            let (ok, out) = c.run(&["check", "main.zx", "--verifier", backend]);
+            assert_eq!(ok, expected, "{backend}: {out}");
+        }
+    }
+}
+
+#[test]
+fn exclusive_borrow_enforces_alias_rules_and_executes() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new("fn main(a: [u32; 2]) -> u32 requires { true } ensures { result == a[0] } { let owned = move a; let view = borrow mut owned; let x: u32 = view[0]; end view; let b = borrow owned; return x + b[1] - b[1]; }");
+    // This expression can overflow, so the default verifier must reject it.
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("body_safety"), "{out}");
+    let c = Case::new("fn main(a: [u32; 2]) -> u32 requires { true } ensures { result == a[0] } { let owned = move a; let view = borrow mut owned; let x: u32 = view[0]; end view; let b = borrow owned; return if b[1] == 0 { x } else { x }; }");
+    c.accept();
+    let (ok, out) = c.run(&["build", "main.zx", "--output", "exclusive.exe"]);
+    assert!(ok, "{out}");
+    let out = Command::new(c.dir.join("exclusive.exe"))
+        .args(["7", "8"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+}
+
+#[test]
+fn exclusive_borrow_rejects_aliasing_and_expired_uses() {
+    let prefix = "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { ";
+    for body in [
+        "let r = borrow a; let m = borrow mut a; return r[0]; }",
+        "let m = borrow mut a; let r = borrow a; return m[0]; }",
+        "let m = borrow mut a; let n = borrow mut a; return m[0]; }",
+        "let m = borrow mut a; let b = move a; return b[0]; }",
+        "let m = borrow mut a; return a[0]; }",
+        "let m = borrow mut a; end m; return m[0]; }",
+    ] {
+        let c = Case::new(&format!("{prefix}{body}"));
+        let (ok, out) = c.run(&["ast", "main.zx"]);
+        assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{body}: {out}");
+        let (ok, out) = c.run(&["check", "main.zx", "--experimental"]);
+        assert!(!ok && out.contains("ZRX-OWNERSHIP"), "{body}: {out}");
+    }
+}
 #[test]
 fn experiment_builds_but_marks_unverified() {
     let c = Case::new(GOOD);

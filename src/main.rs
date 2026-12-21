@@ -135,7 +135,7 @@ fn run() -> Result<(), String> {
                 },
                 "result applies to source-level contract only",
                 None,
-                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v1", "ownership_checked":true, "ownership_model":"affine-shared-array-v1", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v2", "ownership_checked":true, "ownership_model":"affine-array-exclusive-v2", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

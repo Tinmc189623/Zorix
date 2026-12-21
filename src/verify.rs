@@ -179,18 +179,23 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     }
     let pre = enc(&p.pre, &arrays)?;
     let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
-    let mut local_values: Vec<(String, Encoded)> = Vec::new();
+    let mut local_values: Vec<(String, Encoded, &'static str)> = Vec::new();
     for statement in &p.statements {
-        if let Statement::Let { name, value, .. } = statement {
+        if let Statement::Let { name, value, .. } | Statement::Assign { name, value } = statement {
             let encoded = enc(value, &ownership.let_arrays[local_values.len()])?;
-            local_values.push((name.clone(), encoded));
+            let kind = if matches!(statement, Statement::Let { .. }) {
+                "local_safety"
+            } else {
+                "assignment_safety"
+            };
+            local_values.push((name.clone(), encoded, kind));
         }
     }
     let scope = |expr: &str, count: usize| {
         local_values[..count]
             .iter()
             .rev()
-            .fold(expr.to_string(), |inner, (name, value)| {
+            .fold(expr.to_string(), |inner, (name, value, _)| {
                 format!("(let ((v_s_{name} {})) {inner})", value.value)
             })
     };
@@ -209,9 +214,9 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             "sat",
         ),
     ];
-    for (index, (name, value)) in local_values.iter().enumerate() {
+    for (index, (name, value, kind)) in local_values.iter().enumerate() {
         obligations.push((
-            format!("local_safety:{name}"),
+            format!("{kind}:{name}"),
             format!(
                 "(and {} {} {})",
                 pre.safe,

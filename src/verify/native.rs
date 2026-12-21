@@ -116,6 +116,10 @@ pub(super) fn check(program: &Program) -> Result<Outcome, String> {
                 let value = evaluate!(&format!("local_safety:{name}"), value);
                 env.insert(name.clone(), value);
             }
+            Statement::Assign { name, value } => {
+                let value = evaluate!(&format!("assignment_safety:{name}"), value);
+                env.insert(name.clone(), value);
+            }
             _ => return Err("native verifier does not support ownership statements".into()),
         }
     }

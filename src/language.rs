@@ -24,10 +24,31 @@ pub enum Expr {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Statement {
-    Move { from: String, to: String },
-    Borrow { from: String, to: String },
-    End { name: String },
-    Let { name: String, ty: Ty, value: Expr },
+    Move {
+        from: String,
+        to: String,
+    },
+    Borrow {
+        from: String,
+        to: String,
+    },
+    BorrowMut {
+        from: String,
+        to: String,
+    },
+    End {
+        name: String,
+    },
+    Let {
+        name: String,
+        ty: Ty,
+        value: Expr,
+        mutable: bool,
+    },
+    Assign {
+        name: String,
+        value: Expr,
+    },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
@@ -227,7 +248,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             let name = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end",
+                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -261,17 +282,49 @@ pub fn parse(s: &str) -> Result<Program, String> {
     p.need("}")?;
     p.need("{")?;
     let mut statements = Vec::new();
-    while p.peek() == "let" || p.peek() == "end" {
+    while p.peek() != "return" && p.peek() != "<eof>" {
+        if statements.len() > 256 {
+            return Err("function body exceeds 256 statements".into());
+        }
+        if p.eat("repeat") {
+            let count = parse_u32_literal(&p.take())? as usize;
+            if !(1..=32).contains(&count) {
+                return Err("repeat count must be 1..=32".into());
+            }
+            p.need("{")?;
+            let mut loop_body = Vec::new();
+            while !p.eat("}") {
+                if p.peek() == "<eof>" {
+                    return Err("unterminated repeat body".into());
+                }
+                let name = p.ident()?;
+                p.need("=")?;
+                let value = p.expr(0)?;
+                p.need(";")?;
+                loop_body.push(Statement::Assign { name, value });
+                if loop_body.len() > 256 {
+                    return Err("repeat body exceeds 256 statements".into());
+                }
+            }
+            if loop_body.is_empty() || statements.len() + loop_body.len() * count > 256 {
+                return Err("repeat must contain 1..=256 expanded statements".into());
+            }
+            for _ in 0..count {
+                statements.extend(loop_body.iter().cloned());
+            }
+            continue;
+        }
         if p.eat("end") {
             let name = p.ident()?;
             p.need(";")?;
             statements.push(Statement::End { name });
-        } else {
+        } else if p.peek() == "let" {
             p.need("let")?;
+            let mutable = p.eat("mut");
             let to = p.ident()?;
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
-                "return", "u32", "bool", "let", "move", "borrow", "end",
+                "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -291,19 +344,37 @@ pub fn parse(s: &str) -> Result<Program, String> {
                     name: to,
                     ty,
                     value,
+                    mutable,
                 });
                 continue;
             }
+            if mutable {
+                return Err("mutable local requires an explicit scalar type".into());
+            }
             p.need("=")?;
             let op = p.take();
+            let exclusive = op == "borrow" && p.eat("mut");
             let from = p.ident()?;
             p.need(";")?;
             statements.push(match op.as_str() {
                 "move" => Statement::Move { from, to },
+                "borrow" if exclusive => Statement::BorrowMut { from, to },
                 "borrow" => Statement::Borrow { from, to },
                 _ => return Err(format!("expected move or borrow, got {op}")),
             });
+        } else {
+            let name = p.ident()?;
+            p.need("=")?;
+            let value = p.expr(0)?;
+            p.need(";")?;
+            statements.push(Statement::Assign { name, value });
         }
+        if statements.len() > 256 {
+            return Err("function body exceeds 256 statements".into());
+        }
+    }
+    if statements.len() > 256 {
+        return Err("function body exceeds 256 statements".into());
     }
     p.need("return")?;
     let body = p.expr(0)?;
@@ -317,9 +388,16 @@ pub fn parse(s: &str) -> Result<Program, String> {
     }
     let ownership = crate::ownership::analyze(&params, &statements)?;
     let mut body_env = env.clone();
+    let mut mutable_locals = std::collections::HashSet::new();
     let mut local_index = 0;
     for statement in &statements {
-        if let Statement::Let { name, ty, value } = statement {
+        if let Statement::Let {
+            name,
+            ty,
+            value,
+            mutable,
+        } = statement
+        {
             let mut local_env = body_env.clone();
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
@@ -328,6 +406,21 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 return Err(format!("local {name} has an incompatible initializer"));
             }
             body_env.insert(name.clone(), ty.clone());
+            if *mutable {
+                mutable_locals.insert(name.clone());
+            }
+            local_index += 1;
+        } else if let Statement::Assign { name, value } = statement {
+            if !mutable_locals.contains(name) {
+                return Err(format!("assignment requires a mutable local: {name}"));
+            }
+            let mut local_env = body_env.clone();
+            for (alias, (_, len)) in &ownership.let_arrays[local_index] {
+                local_env.insert(alias.clone(), Ty::Array(*len));
+            }
+            if Some(&type_of(value, &local_env)?) != body_env.get(name) {
+                return Err(format!("assignment to {name} has an incompatible type"));
+            }
             local_index += 1;
         }
     }
@@ -460,16 +553,31 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
     ));
     for stmt in &p.statements {
         match stmt {
-            Statement::Move { from, to } => out.push_str(&format!(" let v_{to} = v_{from};\n")),
+            Statement::Move { from, to } => out.push_str(&format!(" let mut v_{to} = v_{from};\n")),
             Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
+            Statement::BorrowMut { from, to } => {
+                out.push_str(&format!(" let v_{to} = &mut v_{from};\n"))
+            }
             Statement::End { name } => out.push_str(&format!(" let _ = v_{name};\n")),
-            Statement::Let { name, ty, value } => {
+            Statement::Let {
+                name,
+                ty,
+                value,
+                mutable,
+            } => {
                 let ty = match ty {
                     Ty::U32 => "u32",
                     Ty::Bool => "bool",
                     Ty::Array(_) => return Err("array locals unsupported".into()),
                 };
-                out.push_str(&format!(" let v_{name}: {ty} = {};\n", rust_expr(value)));
+                let binding = if *mutable { "mut " } else { "" };
+                out.push_str(&format!(
+                    " let {binding}v_{name}: {ty} = {};\n",
+                    rust_expr(value)
+                ));
+            }
+            Statement::Assign { name, value } => {
+                out.push_str(&format!(" v_{name} = {};\n", rust_expr(value)))
             }
         }
     }
