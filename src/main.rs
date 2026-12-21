@@ -19,7 +19,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if args.len() == 2 && ["--help", "-h"].contains(&args[1].as_str()) {
-        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [--allow-privileged] [--link-search path] [--link-lib library] [-- program arguments]");
+        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--target host|x86_64-unknown-none] [--entry function|interrupt-callback] [--verifier z3|native] [--experimental] [--allow-privileged] [--link-search path] [--link-lib library] [-- program arguments]");
         return Ok(());
     }
     if args.len() < 3 {
@@ -29,6 +29,14 @@ fn run() -> Result<(), String> {
     let options = cli::parse(action, &args[3..])?;
     let source = fs::read_to_string(&args[2]).map_err(|e| format!("cannot read source: {e}"))?;
     let program = parse(&source)?;
+    let target = options.target.as_deref().unwrap_or("host");
+    let entry = options.entry.as_deref().unwrap_or("function");
+    if target != "host" && (!options.link_libs.is_empty() || !options.link_search.is_empty()) {
+        return Err(
+            "bare object linking is performed by the consumer; link options are not supported"
+                .into(),
+        );
+    }
     if options.allow_privileged && (!options.experimental || program.intrinsics.is_empty()) {
         return Err(
             "--allow-privileged requires --experimental and privileged intrinsic declarations"
@@ -100,8 +108,12 @@ fn run() -> Result<(), String> {
                     Path::new(&args[2]),
                     Path::new(&baseline),
                     Path::new(output),
-                    &options.link_libs,
-                    &options.link_search,
+                    &compiler::BuildOptions {
+                        target,
+                        entry,
+                        link_libs: &options.link_libs,
+                        link_search: &options.link_search,
+                    },
                 )?;
             } else if action == "run" {
                 let output = compiler::run(
@@ -139,7 +151,7 @@ fn run() -> Result<(), String> {
                     "execution is unverified"
                 },
                 None,
-                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v8", "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "privileged_intrinsics":if program.intrinsics.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v9", "target":target, "artifact":if action == "build" && target != "host" {"relocatable_object"} else if action == "build" {"executable"} else {"none"}, "artifact_entry":if action == "build" && target != "host" { if entry == "interrupt-callback" {"zorix_interrupt_dispatch"} else {"zorix_entry"} } else {"none"}, "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "privileged_intrinsics":if program.intrinsics.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

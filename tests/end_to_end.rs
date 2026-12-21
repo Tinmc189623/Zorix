@@ -54,6 +54,270 @@ fn solver_available() -> bool {
 }
 const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
 
+#[test]
+fn bare_target_emits_verified_x86_64_relocatable_object() {
+    let c = Case::new("fn inc(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { return x + 1; } fn main(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { let y: u32 = inc(x); return y; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "verified");
+    assert_eq!(report["details"]["artifact"], "relocatable_object");
+    assert_eq!(report["details"]["target"], "x86_64-unknown-none");
+    let bytes = fs::read(c.dir.join("program.o")).unwrap();
+    assert_eq!(&bytes[..6], b"\x7fELF\x02\x01");
+    assert_eq!(&bytes[16..20], &[1, 0, 62, 0]);
+    assert!(bytes
+        .windows(b"zorix_entry".len())
+        .any(|w| w == b"zorix_entry"));
+    assert!(bytes
+        .windows(b"ZORIX_VERIFICATION_STATUS".len())
+        .any(|w| w == b"ZORIX_VERIFICATION_STATUS"));
+}
+
+#[test]
+fn bare_target_rejects_unsupported_programs_and_preserves_output() {
+    let c = Case::new(
+        "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { return a[0]; }",
+    );
+    c.accept();
+    fs::write(c.dir.join("program.o"), b"preserve").unwrap();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(
+        !ok && out.contains("bare target supports only u32 parameters"),
+        "{out}"
+    );
+    assert_eq!(fs::read(c.dir.join("program.o")).unwrap(), b"preserve");
+    assert!(
+        !c.run(&["run", "main.zx", "--target", "x86_64-unknown-none"])
+            .0
+    );
+    assert!(
+        !c.run(&["build", "main.zx", "--target", "unknown", "--output", "other.o"])
+            .0
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn bare_target_compiles_privileged_intrinsics_without_executing_them() {
+    let c = Case::new("intrinsic fn mmio_read32(low: u32, high: u32) -> u32; intrinsic fn irq_save_disable() -> u32; fn main(low: u32, high: u32) -> u32 requires { true } ensures { true } { return if low == 0 { irq_save_disable() } else { mmio_read32(low, high) }; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--allow-privileged",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(ok && out.contains("experimental_unverified"), "{out}");
+    let bytes = fs::read(c.dir.join("program.o")).unwrap();
+    assert_eq!(&bytes[..4], b"\x7fELF");
+}
+
+#[test]
+fn bare_interrupt_callback_has_explicit_entry_and_signature() {
+    let c = Case::new("fn main(vector: u32) -> u32 requires { true } ensures { result == vector } { return vector; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--entry",
+        "interrupt-callback",
+        "--output",
+        "handler.o",
+    ]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["details"]["artifact_entry"],
+        "zorix_interrupt_dispatch"
+    );
+    let bytes = fs::read(c.dir.join("handler.o")).unwrap();
+    assert!(bytes
+        .windows(b"zorix_interrupt_dispatch".len())
+        .any(|w| w == b"zorix_interrupt_dispatch"));
+    assert!(
+        !c.run(&[
+            "build",
+            "main.zx",
+            "--entry",
+            "interrupt-callback",
+            "--output",
+            "invalid.o"
+        ])
+        .0
+    );
+    let bad = Case::new("fn main() -> u32 requires { true } ensures { result == 0 } { return 0; }");
+    bad.accept();
+    let (ok, out) = bad.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--target",
+        "x86_64-unknown-none",
+        "--entry",
+        "interrupt-callback",
+        "--output",
+        "bad.o",
+    ]);
+    assert!(
+        !ok && out.contains("requires exactly one u32 vector parameter"),
+        "{out}"
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn bare_interrupt_callback_is_callable_by_a_host_stub() {
+    let c = Case::new("fn main(vector: u32) -> u32 requires { true } ensures { result == vector } { return vector; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--entry",
+        "interrupt-callback",
+        "--output",
+        "handler.o",
+    ]);
+    assert!(ok, "{out}");
+    fs::write(c.dir.join("caller.c"), "#include <stdint.h>\nextern uint32_t zorix_interrupt_dispatch(uint32_t);\nint main(void) { return zorix_interrupt_dispatch(44) == 44 ? 0 : 1; }\n").unwrap();
+    let link = Command::new("cc")
+        .current_dir(&c.dir)
+        .args(["caller.c", "handler.o", "-o", "caller"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert!(Command::new(c.dir.join("caller"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn bare_object_links_and_runs_against_a_native_c_caller() {
+    let c = Case::new(
+        "fn main(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { return x + 1; }",
+    );
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(ok, "{out}");
+    fs::write(c.dir.join("caller.c"), "#include <stdint.h>\nextern uint32_t zorix_entry(uint32_t);\nextern const uint8_t ZORIX_VERIFICATION_STATUS;\nint main(void) { return zorix_entry(5) == 6 && ZORIX_VERIFICATION_STATUS == 1 ? 0 : 1; }\n").unwrap();
+    let link = Command::new("cc")
+        .current_dir(&c.dir)
+        .args(["caller.c", "program.o", "-o", "caller"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert!(Command::new(c.dir.join("caller"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn bare_object_preserves_short_circuit_arithmetic_and_extern_calls() {
+    let c = Case::new("extern fn add_two(x: u32) -> u32; fn main(x: u32) -> u32 requires { true } ensures { true } { return if x == 0 { 0 } else { add_two(10 / x) }; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(ok && out.contains("experimental_unverified"), "{out}");
+    fs::write(c.dir.join("caller.c"), "#include <stdint.h>\nextern uint32_t zorix_entry(uint32_t);\nextern const uint8_t ZORIX_VERIFICATION_STATUS;\nuint32_t add_two(uint32_t x) { return x + 2; }\nint main(void) { return zorix_entry(0) == 0 && zorix_entry(2) == 7 && ZORIX_VERIFICATION_STATUS == 0 ? 0 : 1; }\n").unwrap();
+    let link = Command::new("cc")
+        .current_dir(&c.dir)
+        .args(["caller.c", "program.o", "-o", "caller"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert!(Command::new(c.dir.join("caller"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn bare_mmio_intrinsics_operate_on_caller_owned_aligned_ram() {
+    let c = Case::new("intrinsic fn mmio_read32(low: u32, high: u32) -> u32; intrinsic fn mmio_write32(low: u32, high: u32, value: u32) -> u32; fn main(low: u32, high: u32) -> u32 requires { true } ensures { true } { let ignored: u32 = mmio_write32(low, high, 123); return mmio_read32(low, high); }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--allow-privileged",
+        "--target",
+        "x86_64-unknown-none",
+        "--output",
+        "program.o",
+    ]);
+    assert!(ok && out.contains("experimental_unverified"), "{out}");
+    fs::write(c.dir.join("caller.c"), "#include <stdint.h>\nextern uint32_t zorix_entry(uint32_t, uint32_t);\nextern const uint8_t ZORIX_VERIFICATION_STATUS;\nint main(void) { uint32_t cell = 7; uintptr_t p = (uintptr_t)&cell; return zorix_entry((uint32_t)p, (uint32_t)(p >> 32)) == 123 && cell == 123 && ZORIX_VERIFICATION_STATUS == 0 ? 0 : 1; }\n").unwrap();
+    let link = Command::new("cc")
+        .current_dir(&c.dir)
+        .args(["caller.c", "program.o", "-o", "caller"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert!(Command::new(c.dir.join("caller"))
+        .status()
+        .unwrap()
+        .success());
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn privileged_intrinsics_are_opt_in_and_compile_without_executing_instructions() {
@@ -114,8 +378,16 @@ fn privileged_intrinsics_reject_invalid_values_before_hardware_access() {
         ("io_read8(65536)", "I/O port exceeds u16"),
         ("io_write8(1, 256)", "I/O value exceeds u8"),
         ("irq_restore(2)", "interrupt state must be 0 or 1"),
+        (
+            "mmio_read32(0, 0)",
+            "MMIO address must be nonzero and 4-byte aligned",
+        ),
+        (
+            "mmio_write32(2, 1, 5)",
+            "MMIO address must be nonzero and 4-byte aligned",
+        ),
     ] {
-        let declarations = "intrinsic fn io_read8(port: u32) -> u32; intrinsic fn io_write8(port: u32, value: u32) -> u32; intrinsic fn irq_restore(state: u32) -> u32;";
+        let declarations = "intrinsic fn io_read8(port: u32) -> u32; intrinsic fn io_write8(port: u32, value: u32) -> u32; intrinsic fn irq_restore(state: u32) -> u32; intrinsic fn mmio_read32(low: u32, high: u32) -> u32; intrinsic fn mmio_write32(low: u32, high: u32, value: u32) -> u32;";
         let c = Case::new(&format!("{declarations} fn main() -> u32 requires {{ true }} ensures {{ true }} {{ return {call}; }}"));
         c.accept();
         let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--allow-privileged"]);
@@ -539,7 +811,7 @@ fn heap_raw_pointer_is_verified_compiled_and_executed() {
     let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
     assert!(ok, "{out}");
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["details"]["semantics"], "zorix.subset.v8");
+    assert_eq!(report["details"]["semantics"], "zorix.subset.v9");
     assert_eq!(
         report["details"]["ownership_model"],
         "affine-array-heap-raw-v5"

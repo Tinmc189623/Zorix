@@ -1,0 +1,6 @@
+fn main(value: u32) -> u32
+requires { value < 100 }
+ensures { result == value + 1 }
+{
+    return value + 1;
+}
