@@ -121,15 +121,34 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
             lengths.insert(to.clone(), length);
         }
         match stmt {
+            Statement::Alloc { name, length } => {
+                lengths.insert(name.clone(), 0);
+                out.push_str(&format!(" let __zorix_length_{statement_index} = {};\n assert!(__zorix_length_{statement_index} <= {MAX_DYNAMIC_LENGTH}, \"allocation length exceeds {MAX_DYNAMIC_LENGTH}\");\n let mut v_{name} = vec![0u32; __zorix_length_{statement_index} as usize].into_boxed_slice();\n", rust_expr_with_raw(length, &raw)));
+            }
+            Statement::Free { name } => {
+                for param in &p.params {
+                    if ownership.freed_owners.get(&param.name) == Some(name) {
+                        out.push_str(&format!(
+                            " let __zorix_freed_final_{} = *v_{name};\n",
+                            param.name
+                        ));
+                    }
+                }
+                out.push_str(&format!(" drop(v_{name});\n"));
+            }
             Statement::Heap { from, to } => {
                 out.push_str(&format!(" let mut v_{to} = Box::new(v_{from});\n"))
             }
             Statement::Raw { from, to } => {
                 raw.insert(to.clone());
                 let length = lengths[to];
-                out.push_str(&format!(
-                    " let v_{to}: *mut [u32; {length}] = &mut *v_{from};\n"
-                ));
+                if length == 0 {
+                    out.push_str(&format!(" let v_{to}: *mut [u32] = &mut *v_{from};\n"));
+                } else {
+                    out.push_str(&format!(
+                        " let v_{to}: *mut [u32; {length}] = &mut *v_{from};\n"
+                    ));
+                }
             }
             Statement::Move { from, to } => out.push_str(&format!(" let mut v_{to} = v_{from};\n")),
             Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
@@ -174,12 +193,15 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
     ));
     for param in &p.params {
         if matches!(param.ty, Ty::Array(_)) {
-            let owner = ownership
-                .final_owners
-                .get(&param.name)
-                .ok_or("missing final array owner")?;
+            let owner = if let Some(owner) = ownership.final_owners.get(&param.name) {
+                format!("v_{owner}")
+            } else if ownership.freed_owners.contains_key(&param.name) {
+                format!("__zorix_freed_final_{}", param.name)
+            } else {
+                return Err("missing final array owner".into());
+            };
             out.push_str(&format!(
-                " let __zorix_final_{} = v_{};\n let v_{} = __zorix_input_{};\n",
+                " let __zorix_final_{} = {};\n let v_{} = __zorix_input_{};\n",
                 param.name, owner, param.name, param.name
             ));
         }

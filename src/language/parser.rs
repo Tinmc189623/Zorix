@@ -264,7 +264,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw",
+                "heap", "raw", "alloc", "free",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -331,7 +331,11 @@ pub fn parse(s: &str) -> Result<Program, String> {
             }
             continue;
         }
-        if p.eat("end") {
+        if p.eat("free") {
+            let name = p.ident()?;
+            p.need(";")?;
+            statements.push(Statement::Free { name });
+        } else if p.eat("end") {
             let name = p.ident()?;
             p.need(";")?;
             statements.push(Statement::End { name });
@@ -342,7 +346,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw",
+                "heap", "raw", "alloc", "free",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -371,6 +375,14 @@ pub fn parse(s: &str) -> Result<Program, String> {
             }
             p.need("=")?;
             let op = p.take();
+            if op == "alloc" {
+                p.need("(")?;
+                let length = p.expr(0)?;
+                p.need(")")?;
+                p.need(";")?;
+                statements.push(Statement::Alloc { name: to, length });
+                continue;
+            }
             let exclusive = op == "borrow" && p.eat("mut");
             let from = p.ident()?;
             p.need(";")?;
@@ -380,7 +392,11 @@ pub fn parse(s: &str) -> Result<Program, String> {
                 "raw" => Statement::Raw { from, to },
                 "borrow" if exclusive => Statement::BorrowMut { from, to },
                 "borrow" => Statement::Borrow { from, to },
-                _ => return Err(format!("expected move, heap, raw or borrow, got {op}")),
+                _ => {
+                    return Err(format!(
+                        "expected alloc, move, heap, raw or borrow, got {op}"
+                    ))
+                }
             });
         } else {
             statements.push(p.assignment()?);
@@ -407,7 +423,16 @@ pub fn parse(s: &str) -> Result<Program, String> {
     let mut mutable_locals = std::collections::HashSet::new();
     let mut local_index = 0;
     for statement in &statements {
-        if let Statement::Let {
+        if let Statement::Alloc { length, .. } = statement {
+            let mut local_env = body_env.clone();
+            for (alias, (_, len)) in &ownership.let_arrays[local_index] {
+                local_env.insert(alias.clone(), Ty::Array(*len));
+            }
+            if type_of(length, &local_env, &functions)? != Ty::U32 {
+                return Err("allocation length must be u32".into());
+            }
+            local_index += 1;
+        } else if let Statement::Let {
             name,
             ty,
             value,
@@ -492,6 +517,7 @@ fn reserved(name: &str) -> bool {
         || [
             "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
             "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final", "heap", "raw",
+            "alloc", "free",
         ]
         .contains(&name)
 }

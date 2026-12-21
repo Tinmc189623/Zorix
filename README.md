@@ -2,7 +2,7 @@
 
 **Zorix 是一门面向 AI Agent 的实验性系统编程语言：用 Rust 编写编译器，以契约和所有权检查验证程序。**
 
-[项目网站](https://tinmc189623.github.io/Zorix/) · [语言指南](docs/LANGUAGE.md) · [路线图](docs/ROADMAP.md)
+[项目网站](https://tinmc189623.github.io/Zorix/) · [入门教程](docs/TUTORIAL.md) · [语言指南](docs/LANGUAGE.md) · [路线图](docs/ROADMAP.md)
 
 [![CI](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml/badge.svg)](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE) [![Status: prototype](https://img.shields.io/badge/status-research%20prototype-orange)](docs/ROADMAP.md)
 
@@ -23,7 +23,7 @@ ensures { result == data[index] }
 
 验证器检查数组访问的边界和函数契约；所有权检查器拒绝移动后使用或借用未结束时移动所有者。结果使用 JSON 输出，供 Agent 消费。完整代码见 [示例项目](examples/first-project/README.md)。
 
-开发版支持带契约的受限纯函数、标量赋值、固定次数循环、定长数组写入，以及由数组转入堆后创建的受限独占原始指针；契约可区分入口与出口数组状态。自研验证后端仅适用于无参数且无辅助函数的确定性程序。详见 [架构与自研路线](docs/ARCHITECTURE.md)。
+开发版支持带契约的受限纯函数、标量赋值、固定次数循环、定长数组写入，以及有界动态堆数组、受限独占原始指针和显式释放；契约可区分入口与出口数组状态。自研验证后端仅适用于无参数且无辅助函数的确定性程序。详见 [架构与自研路线](docs/ARCHITECTURE.md)。
 
 支持的语法、运算符优先级和错误语义见 [语言指南](docs/LANGUAGE.md)。
 

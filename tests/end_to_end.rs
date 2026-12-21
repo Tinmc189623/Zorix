@@ -55,6 +55,119 @@ fn solver_available() -> bool {
 const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
 
 #[test]
+fn dynamic_allocation_pointer_write_and_free_are_verified_and_executed() {
+    let c = Case::new("fn main(n: u32, i: u32) -> u32 requires { n <= 32 && i < n } ensures { result == 9 } { let h = alloc(n); let p = raw h; p[i] = 9; let x: u32 = p[i]; end p; free h; return x; }");
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx", "--", "4", "3"]);
+    assert!(ok, "{out}");
+    let result: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["details"]["execution"]["stdout"], "9\n");
+}
+
+#[test]
+fn dynamic_allocation_checks_length_bounds_and_zero_initialization() {
+    for source in [
+        "fn main(n: u32) -> u32 requires { n > 0 && n <= 32 } ensures { result == 0 } { let h = alloc(n); return h[n - 1]; }",
+        "fn main() -> u32 requires { true } ensures { result == 7 } { let h = alloc(0); free h; return 7; }",
+    ] {
+        let c = Case::new(source);
+        c.accept();
+        let (ok, out) = c.run(&["check", "main.zx"]);
+        assert!(ok, "{out}");
+    }
+    for (source, expected) in [
+        ("fn main(n: u32) -> u32 requires { true } ensures { true } { let h = alloc(n); return 0; }", "allocation_safety"),
+        ("fn main(n: u32, i: u32) -> u32 requires { n <= 32 } ensures { true } { let h = alloc(n); return h[i]; }", "body_safety"),
+        ("fn main() -> u32 requires { true } ensures { true } { let h = alloc(0); h[0] = 1; return 0; }", "store_safety"),
+    ] {
+        let c = Case::new(source);
+        c.accept();
+        let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
+        assert!(!ok && out.contains(expected), "{out}");
+        assert!(!c.dir.join("program.exe").exists());
+    }
+}
+
+#[test]
+fn dynamic_allocations_keep_length_and_contents_independent() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 12 } { let mut n: u32 = 2; let first = alloc(n); n = 1; let second = alloc(n); first[1] = 7; second[0] = 5; let x: u32 = first[1] + second[0]; free first; free second; return x; }");
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["details"]["execution"]["stdout"], "12\n");
+}
+
+#[test]
+fn allocation_length_checks_helper_contracts() {
+    let c = Case::new("fn size(x: u32) -> u32 requires { x < 32 } ensures { result == x + 1 } { return x + 1; } fn main(n: u32) -> u32 requires { n <= 32 } ensures { true } { let h = alloc(size(n)); return 0; }");
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("allocation_safety"), "{out}");
+}
+
+#[test]
+fn dynamic_allocation_fails_closed_and_experimental_length_is_checked() {
+    let c = Case::new("fn main(n: u32) -> u32 requires { true } ensures { true } { let h = alloc(n); free h; return 0; }");
+    c.accept();
+    let result = Command::new(&c.exe)
+        .current_dir(&c.dir)
+        .env("ZORIX_Z3", c.dir.join("missing-z3"))
+        .args(["build", "main.zx", "--output", "program.exe"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("cannot start Z3"));
+    assert!(!c.dir.join("program.exe").exists());
+    let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--", "33"]);
+    assert!(
+        !ok && out.contains("allocation length exceeds 32") && out.contains("UNVERIFIED"),
+        "{out}"
+    );
+
+    let closed = Case::new("fn main() -> u32 requires { true } ensures { true } { let h = alloc(0); free h; return 0; }");
+    closed.accept();
+    let (ok, out) = closed.run(&["check", "main.zx", "--verifier", "native"]);
+    assert!(!ok && out.contains("unverified"), "{out}");
+}
+
+#[test]
+fn free_preserves_final_snapshot_of_original_array() {
+    let c = Case::new("fn main(a: [u32; 2]) -> u32 requires { a[0] == 3 } ensures { result == 7 && final(a[0]) == 7 && a[0] == 3 } { let h = heap a; h[0] = 7; free h; return 7; }");
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx", "--", "3", "4"]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn free_rejects_double_free_use_after_free_and_active_loans() {
+    for statements in [
+        "let h = alloc(1); free h; free h; return 0;",
+        "let h = alloc(1); free h; return h[0];",
+        "let h = alloc(1); free h; h[0] = 1; return 0;",
+        "let h = alloc(1); let p = raw h; free h; return p[0];",
+        "let h = alloc(1); let p = raw h; end p; free h; return p[0];",
+        "let h = alloc(1); let b = borrow h; free h; return b[0];",
+        "let h = alloc(1); let p = raw h; free p; return 0;",
+        "free a; return 0;",
+        "let h = alloc(1); let moved = move h; free h; return 0;",
+    ] {
+        let c = Case::new(&format!(
+            "fn main(a: [u32; 1]) -> u32 requires {{ true }} ensures {{ true }} {{ {statements} }}"
+        ));
+        let (ok, out) = c.run(&[
+            "build",
+            "main.zx",
+            "--experimental",
+            "--output",
+            "program.exe",
+        ]);
+        assert!(!ok && out.contains("ownership:"), "{statements}: {out}");
+        assert!(!c.dir.join("program.exe").exists());
+    }
+}
+
+#[test]
 fn heap_raw_pointer_is_verified_compiled_and_executed() {
     let source = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 && a[i] < 4294967295 } ensures { result == a[i] + 1 && final(a[i]) == result } { let h = heap a; let p = raw h; p[i] = p[i] + 1; end p; let h2 = move h; return h2[i]; }";
     let c = Case::new(source);
@@ -62,10 +175,10 @@ fn heap_raw_pointer_is_verified_compiled_and_executed() {
     let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
     assert!(ok, "{out}");
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["details"]["semantics"], "zorix.subset.v5");
+    assert_eq!(report["details"]["semantics"], "zorix.subset.v6");
     assert_eq!(
         report["details"]["ownership_model"],
-        "affine-array-heap-raw-v4"
+        "affine-array-heap-raw-v5"
     );
     assert_eq!(report["details"]["machine_code_verified"], false);
     let output = Command::new(c.dir.join("program.exe"))

@@ -1,4 +1,4 @@
-use crate::language::{Expr, Function, Program, Statement, Ty};
+use crate::language::{Expr, Function, Program, Statement, Ty, MAX_DYNAMIC_LENGTH};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -67,7 +67,12 @@ fn enc_inner(
         Expr::Index(v, i) | Expr::FinalIndex(v, i) => {
             let idx = enc_inner(i, arrays, functions, current, counter)?;
             let (origin, n) = arrays.get(v).ok_or("unknown array")?;
-            let n = *n;
+            let bound = if *n == 0 {
+                format!("v_len_{origin}")
+            } else {
+                n.to_string()
+            };
+            let n = if *n == 0 { MAX_DYNAMIC_LENGTH } else { *n };
             let prefix = if current || matches!(e, Expr::FinalIndex(..)) {
                 "v_c"
             } else {
@@ -89,7 +94,7 @@ fn enc_inner(
                 value: val,
                 safe: format!(
                     "(and {} (<= 0 {}) (< {} {}))",
-                    idx.safe, idx.value, idx.value, n
+                    idx.safe, idx.value, idx.value, bound
                 ),
             })
         }
@@ -246,6 +251,8 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
         } else if let Statement::Store { index, value, .. } = stmt {
             collect_calls(index, &mut reachable);
             collect_calls(value, &mut reachable);
+        } else if let Statement::Alloc { length, .. } = stmt {
+            collect_calls(length, &mut reachable);
         }
     }
     for f in p.functions.iter().rev() {
@@ -337,6 +344,10 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     let pre = enc(&p.pre, &arrays, &p.functions, false)?;
     let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
     enum Step {
+        Alloc {
+            name: String,
+            length: Encoded,
+        },
         Scalar {
             name: String,
             value: Encoded,
@@ -352,7 +363,19 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     }
     let mut steps: Vec<Step> = Vec::new();
     for statement in &p.statements {
-        if let Statement::Let { name, value, .. } | Statement::Assign { name, value } = statement {
+        if let Statement::Alloc { name, length } = statement {
+            steps.push(Step::Alloc {
+                name: name.clone(),
+                length: enc(
+                    length,
+                    &ownership.let_arrays[steps.len()],
+                    &p.functions,
+                    true,
+                )?,
+            });
+        } else if let Statement::Let { name, value, .. } | Statement::Assign { name, value } =
+            statement
+        {
             let encoded = enc(
                 value,
                 &ownership.let_arrays[steps.len()],
@@ -387,9 +410,13 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             .enumerate()
             .rev()
             .fold(expr.to_string(), |inner, (n, step)| match step {
+                Step::Alloc { name, length } => {
+                    let cells = (0..MAX_DYNAMIC_LENGTH).map(|i| format!("(v_c_{}_{}_{} 0)", name.len(), name, i)).collect::<Vec<_>>().join(" ");
+                    format!("(let ((v_len_{name} {}) {cells}) {inner})", length.value)
+                }
                 Step::Scalar { name, value, .. } => format!("(let ((v_s_{name} {})) {inner})", value.value),
                 Step::Store { origin, len, index, value, .. } => {
-                    let updates = (0..*len).map(|i| {
+                    let updates = (0..if *len == 0 { MAX_DYNAMIC_LENGTH } else { *len }).map(|i| {
                         let symbol = format!("v_c_{}_{}_{}", origin.len(), origin, i);
                         format!("({symbol} (ite (= __store_idx_{n} {i}) __store_value_{n} {symbol}))")
                     }).collect::<Vec<_>>().join(" ");
@@ -443,9 +470,17 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
     ];
     for (index, step) in steps.iter().enumerate() {
         let (name, safety) = match step {
+            Step::Alloc { name, length } => (
+                format!("allocation_safety:{name}"),
+                format!(
+                    "(and {} (<= 0 {}) (<= {} {}))",
+                    length.safe, length.value, length.value, MAX_DYNAMIC_LENGTH
+                ),
+            ),
             Step::Scalar { name, value, kind } => (format!("{kind}:{name}"), value.safe.clone()),
             Step::Store {
                 name,
+                origin,
                 len,
                 index,
                 value,
@@ -454,7 +489,15 @@ fn check_single(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
                 format!("store_safety:{name}"),
                 format!(
                     "(and {} {} (<= 0 {}) (< {} {}))",
-                    index.safe, value.safe, index.value, index.value, len
+                    index.safe,
+                    value.safe,
+                    index.value,
+                    index.value,
+                    if *len == 0 {
+                        format!("v_len_{origin}")
+                    } else {
+                        len.to_string()
+                    }
                 ),
             ),
         };

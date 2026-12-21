@@ -22,11 +22,13 @@ pub struct Ownership {
     pub live_arrays: HashMap<String, (String, usize)>,
     pub let_arrays: Vec<HashMap<String, (String, usize)>>,
     pub final_owners: HashMap<String, String>,
+    pub freed_owners: HashMap<String, String>,
 }
 
 pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, String> {
     let mut bindings = HashMap::new();
     let mut let_arrays = Vec::new();
+    let mut freed_owners = HashMap::new();
     let mut names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
     for param in params {
         if let Ty::Array(length) = param.ty {
@@ -47,6 +49,53 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
     }
     for statement in statements {
         match statement {
+            Statement::Alloc { name, length } => {
+                if !names.insert(name.clone()) {
+                    return Err(format!("ownership: duplicate binding {name}"));
+                }
+                check_bindings_uses(length, &bindings)?;
+                let_arrays.push(live_arrays(&bindings));
+                // Length zero is the internal marker for a runtime-sized array;
+                // fixed array parameter types are restricted to lengths 1..=32.
+                bindings.insert(
+                    name.clone(),
+                    Binding {
+                        origin: name.clone(),
+                        length: 0,
+                        heap: true,
+                        live: true,
+                        kind: Kind::Owner {
+                            loans: 0,
+                            exclusive: false,
+                        },
+                    },
+                );
+            }
+            Statement::Free { name } => {
+                let binding = bindings
+                    .get_mut(name)
+                    .ok_or_else(|| format!("ownership: unknown heap owner {name}"))?;
+                if !binding.live {
+                    return Err(format!("ownership: {name} is no longer live"));
+                }
+                if !binding.heap {
+                    return Err(format!("ownership: cannot free non-heap owner {name}"));
+                }
+                match binding.kind {
+                    Kind::Owner {
+                        loans: 0,
+                        exclusive: false,
+                    } => {}
+                    Kind::Owner { .. } => {
+                        return Err(format!(
+                            "ownership: cannot free {name} while a borrow is active"
+                        ))
+                    }
+                    _ => return Err(format!("ownership: cannot free borrow {name}")),
+                }
+                binding.live = false;
+                freed_owners.insert(binding.origin.clone(), name.clone());
+            }
             Statement::Let { name, value, .. } => {
                 if names.contains(name) {
                     return Err(format!("ownership: duplicate binding {name}"));
@@ -182,6 +231,8 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         );
                     }
                     Statement::End { .. }
+                    | Statement::Alloc { .. }
+                    | Statement::Free { .. }
                     | Statement::Let { .. }
                     | Statement::Assign { .. }
                     | Statement::Store { .. } => {
@@ -235,6 +286,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
         live_arrays,
         let_arrays,
         final_owners,
+        freed_owners,
     })
 }
 

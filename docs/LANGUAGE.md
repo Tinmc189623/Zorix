@@ -13,6 +13,8 @@ scalar_parameters = identifier ":" "u32" ("," identifier ":" "u32")* ","? ;
 parameters  = parameter ("," parameter)* ","? ;
 parameter   = identifier ":" ("u32" | "[" "u32" ";" length "]") ;
 statement   = "let" identifier "=" ("move" | "borrow" | "heap" | "raw") identifier ";"
+            | "let" identifier "=" "alloc" "(" expr ")" ";"
+            | "free" identifier ";"
             | "let" identifier "=" "borrow" "mut" identifier ";"
             | "let" "mut"? identifier ":" ("u32" | "bool") "=" expr ";"
             | identifier "=" expr ";"
@@ -62,7 +64,9 @@ post_expr   = expr including "final" "(" identifier "[" expr "]" ")" ;
 
 `let h = heap a;` 消耗一个尚未分配到堆上的数组所有者，把其值转移到 Rust 后端生成的 `Box<[u32; N]>`。`let p = raw h;` 从堆所有者创建独占原始指针；`p[i]` 和 `p[i] = value;` 沿用数组读写语义和边界证明，`end p;` 结束该指针的使用。指针有效期间不得访问、移动或再次借用所有者，指针不能逃逸或再次借用。示例见 [heap_pointer.zx](../examples/heap_pointer.zx)。
 
-只支持由入口定长数组转移得到的堆对象；不支持任意指针构造、地址运算、指针比较、手动释放、动态尺寸或跨函数传递。对象在函数结束时由 Rust 释放。分配失败和运行时内存耗尽不在证明范围内。原始指针的安全性依赖所有权分析及生成代码正确；`native` 验证器不支持这些语句，默认拒绝，实验模式依然检查所有权并标记未验证。
+`let h = alloc(n);` 创建长度由 `u32` 表达式决定的堆数组，元素初始化为零。当前实现要求证明 `0 <= n <= 32`，允许长度为零；索引必须小于创建时的长度。运行时也检查长度上限。`free h;` 显式释放无活动借用的堆所有者，之后不能再次释放或使用；堆所有者也会在函数结束时自动释放。对入口数组转移得到的堆对象执行 `free` 后，`final(a[i])` 仍表示释放前的最后状态。
+
+动态分配与释放示例见 [dynamic_memory.zx](../examples/dynamic_memory.zx)。不支持任意指针构造、地址运算、指针比较、跨函数传递、重新分配或超出 32 元素的动态数组。分配失败和运行时内存耗尽不在证明范围内。原始指针的安全性依赖所有权分析及生成代码正确；`native` 验证器不支持这些语句，默认拒绝，实验模式依然检查所有权并标记未验证。`alloc` 和 `free` 是新增保留字，之前使用它们作为标识符的源码需要改名；既有契约基线格式不变。
 
 ## 用户定义函数
 

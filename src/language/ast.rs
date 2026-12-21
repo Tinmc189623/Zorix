@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+pub const MAX_DYNAMIC_LENGTH: usize = 32;
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Ty {
     U32,
@@ -33,6 +35,13 @@ pub struct Function {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Statement {
+    Alloc {
+        name: String,
+        length: Expr,
+    },
+    Free {
+        name: String,
+    },
     Heap {
         from: String,
         to: String,
