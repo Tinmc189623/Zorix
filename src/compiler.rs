@@ -72,6 +72,8 @@ pub fn build(
     source: &Path,
     baseline: &Path,
     output: &Path,
+    link_libs: &[String],
+    link_search: &[String],
 ) -> Result<(), String> {
     if fs::symlink_metadata(output).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("output must not be a symbolic link".into());
@@ -93,8 +95,15 @@ pub fn build(
         .map_err(|e| format!("cannot write generated Rust: {e}"))?;
     let executable = work.executable();
     let rustc = std::env::var_os("ZORIX_RUSTC").unwrap_or_else(|| "rustc".into());
-    let result = Command::new(rustc)
-        .args(["--crate-name", "zorix_generated", "--edition", "2021"])
+    let mut command = Command::new(rustc);
+    command.args(["--crate-name", "zorix_generated", "--edition", "2021"]);
+    for path in link_search {
+        command.arg("-L").arg(format!("native={path}"));
+    }
+    for lib in link_libs {
+        command.arg("-l").arg(lib);
+    }
+    let result = command
         .arg(&generated_path)
         .arg("-o")
         .arg(&executable)
@@ -116,10 +125,20 @@ pub fn run(
     source: &Path,
     baseline: &Path,
     args: &[String],
+    link_libs: &[String],
+    link_search: &[String],
 ) -> Result<Output, String> {
     let work = WorkDir::create(&std::env::temp_dir())?;
     let executable = work.0.join(if cfg!(windows) { "run.exe" } else { "run" });
-    build(program, verified, source, baseline, &executable)?;
+    build(
+        program,
+        verified,
+        source,
+        baseline,
+        &executable,
+        link_libs,
+        link_search,
+    )?;
     Command::new(&executable)
         .args(args)
         .output()

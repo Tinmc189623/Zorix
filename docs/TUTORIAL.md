@@ -136,7 +136,15 @@ cargo run --locked -- run examples/functions.zx -- 5
 
 在 `main` 中，`let mut x: u32 = 0;` 可声明可变标量，`repeat 3 { x = x + 1; }` 将固定次数循环展开并逐次验证。循环次数须为 1 至 32 的常量，不支持一般动态循环或循环不变量。完整示例见 [bounded_count.zx](../examples/bounded_count.zx)。
 
-## 8. 看懂错误并修复
+## 8. 与 C 库互操作
+
+可用 `extern fn` 声明 C ABI 函数，配合 `--link-search` 和 `--link-lib` 链接库。当前只支持 `u32` 参数和返回值；编译器不会验证外部函数或其 ABI，必须显式使用 `--experimental`。实际构建示例及边界见 [FFI 指南](FFI.md)。
+
+## 9. 启动线程
+
+`let task = spawn increment(3);` 启动线程，`let value: u32 = join task;` 等待并取得结果。句柄必须且只能等待一次；当前只支持向纯辅助函数传递 `u32` 副本，线程程序也仅可在未验证实验模式运行。可运行 `cargo run --locked -- run examples/threads.zx --experimental`，输出为 `10`。限制和错误语义见 [线程指南](CONCURRENCY.md)。
+
+## 10. 看懂错误并修复
 
 - `baseline unavailable`：先检查源码路径，再按第 3 节接受契约基线。
 - `contract differs from accepted baseline`：契约已更改；审查变化并明确接受新的基线。

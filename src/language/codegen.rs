@@ -68,6 +68,21 @@ fn rust_expr_with_raw(e: &Expr, raw: &std::collections::HashSet<String>) -> Stri
 }
 pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
     let mut out = String::new();
+    for f in &p.externs {
+        let params = f
+            .params
+            .iter()
+            .map(|param| format!("v_{}: u32", param.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let args = f
+            .params
+            .iter()
+            .map(|param| format!("v_{}", param.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("extern \"C\" {{ #[link_name = \"{}\"] fn __zorix_foreign_{}({params}) -> u32; }}\nfn z_fn_{}({params}) -> u32 {{ unsafe {{ __zorix_foreign_{}({args}) }} }}\n", f.name, f.name, f.name, f.name));
+    }
     for f in &p.functions {
         let params = f
             .params
@@ -121,6 +136,32 @@ pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
             lengths.insert(to.clone(), length);
         }
         match stmt {
+            Statement::Spawn { name, call } => {
+                let Expr::Call(function, args) = call else {
+                    return Err("invalid spawn call".into());
+                };
+                for (index, arg) in args.iter().enumerate() {
+                    out.push_str(&format!(
+                        " let __zorix_thread_arg_{statement_index}_{index} = {};\n",
+                        rust_expr_with_raw(arg, &raw)
+                    ));
+                }
+                let args = (0..args.len())
+                    .map(|index| format!("__zorix_thread_arg_{statement_index}_{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    " let v_{name} = std::thread::spawn(move || z_fn_{function}({args}));\n"
+                ));
+            }
+            Statement::Join {
+                name,
+                thread,
+                mutable,
+            } => {
+                let binding = if *mutable { "mut " } else { "" };
+                out.push_str(&format!(" let {binding}v_{name}: u32 = v_{thread}.join().expect(\"spawned thread panicked\");\n"));
+            }
             Statement::Alloc { name, length } => {
                 lengths.insert(name.clone(), 0);
                 out.push_str(&format!(" let __zorix_length_{statement_index} = {};\n assert!(__zorix_length_{statement_index} <= {MAX_DYNAMIC_LENGTH}, \"allocation length exceeds {MAX_DYNAMIC_LENGTH}\");\n let mut v_{name} = vec![0u32; __zorix_length_{statement_index} as usize].into_boxed_slice();\n", rust_expr_with_raw(length, &raw)));

@@ -181,10 +181,54 @@ pub fn parse(s: &str) -> Result<Program, String> {
         allow_final: false,
     };
     let mut functions = Vec::new();
+    let mut externs = Vec::new();
+    let mut signatures = HashMap::new();
+    while p.eat("extern") {
+        p.need("fn")?;
+        let name = p.ident()?;
+        if reserved(&name) || signatures.contains_key(&name) {
+            return Err(format!("reserved or duplicate function {name}"));
+        }
+        p.need("(")?;
+        let mut params = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        if !p.eat(")") {
+            loop {
+                let param = p.ident()?;
+                if reserved(&param) || !names.insert(param.clone()) {
+                    return Err(format!("reserved or duplicate parameter {param}"));
+                }
+                p.need(":")?;
+                p.need("u32")?;
+                params.push(Param {
+                    name: param,
+                    ty: Ty::U32,
+                });
+                if params.len() > 16 {
+                    return Err("at most 16 function parameters are supported".into());
+                }
+                if p.eat(")") {
+                    break;
+                }
+                p.need(",")?;
+                if p.eat(")") {
+                    break;
+                }
+            }
+        }
+        p.need("->")?;
+        p.need("u32")?;
+        p.need(";")?;
+        signatures.insert(name.clone(), params.len());
+        externs.push(ExternalFunction { name, params });
+        if externs.len() > 32 {
+            return Err("at most 32 external functions are supported".into());
+        }
+    }
     while p.peek() == "fn" && p.t.get(p.i + 1).is_some_and(|s| s != "main") {
         p.need("fn")?;
         let name = p.ident()?;
-        if reserved(&name) || functions.iter().any(|f: &Function| f.name == name) {
+        if reserved(&name) || signatures.contains_key(&name) {
             return Err(format!("reserved or duplicate function {name}"));
         }
         if functions.len() >= 32 {
@@ -235,16 +279,17 @@ pub fn parse(s: &str) -> Result<Program, String> {
         if contains_call(&pre) || contains_call(&post) {
             return Err("function calls in contracts are not supported".into());
         }
-        if type_of(&pre, &env, &functions)? != Ty::Bool {
+        if type_of(&pre, &env, &signatures)? != Ty::Bool {
             return Err(format!("requires of {name} must be boolean"));
         }
-        if type_of(&body, &env, &functions)? != Ty::U32 {
+        if type_of(&body, &env, &signatures)? != Ty::U32 {
             return Err(format!("return of {name} must be u32"));
         }
         env.insert("result".into(), Ty::U32);
-        if type_of(&post, &env, &functions)? != Ty::Bool {
+        if type_of(&post, &env, &signatures)? != Ty::Bool {
             return Err(format!("ensures of {name} must be boolean"));
         }
+        signatures.insert(name.clone(), params.len());
         functions.push(Function {
             name,
             params,
@@ -264,7 +309,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw", "alloc", "free",
+                "heap", "raw", "alloc", "free", "extern", "spawn", "join",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -346,7 +391,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
-                "heap", "raw", "alloc", "free",
+                "heap", "raw", "alloc", "free", "extern", "spawn", "join",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -360,6 +405,19 @@ pub fn parse(s: &str) -> Result<Program, String> {
                     _ => return Err("local type must be u32 or bool".into()),
                 };
                 p.need("=")?;
+                if p.eat("join") {
+                    if ty != Ty::U32 {
+                        return Err("join result must be u32".into());
+                    }
+                    let thread = p.ident()?;
+                    p.need(";")?;
+                    statements.push(Statement::Join {
+                        name: to,
+                        thread,
+                        mutable,
+                    });
+                    continue;
+                }
                 let value = p.expr(0)?;
                 p.need(";")?;
                 statements.push(Statement::Let {
@@ -375,6 +433,15 @@ pub fn parse(s: &str) -> Result<Program, String> {
             }
             p.need("=")?;
             let op = p.take();
+            if op == "spawn" {
+                let call = p.expr(0)?;
+                if !matches!(call, Expr::Call(..)) {
+                    return Err("spawn requires a function call".into());
+                }
+                p.need(";")?;
+                statements.push(Statement::Spawn { name: to, call });
+                continue;
+            }
             if op == "alloc" {
                 p.need("(")?;
                 let length = p.expr(0)?;
@@ -415,20 +482,41 @@ pub fn parse(s: &str) -> Result<Program, String> {
     if p.peek() != "<eof>" {
         return Err(format!("unsupported trailing token {}", p.peek()));
     }
-    if type_of(&pre, &env, &functions)? != Ty::Bool {
+    if type_of(&pre, &env, &signatures)? != Ty::Bool {
         return Err("requires must be boolean".into());
     }
     let ownership = crate::ownership::analyze(&params, &statements)?;
+    if !externs.is_empty()
+        && statements
+            .iter()
+            .any(|s| matches!(s, Statement::Spawn { .. }))
+    {
+        return Err("concurrency with external declarations is unsupported".into());
+    }
     let mut body_env = env.clone();
     let mut mutable_locals = std::collections::HashSet::new();
     let mut local_index = 0;
     for statement in &statements {
-        if let Statement::Alloc { length, .. } = statement {
+        if let Statement::Spawn { call, .. } = statement {
             let mut local_env = body_env.clone();
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
             }
-            if type_of(length, &local_env, &functions)? != Ty::U32 {
+            if type_of(call, &local_env, &signatures)? != Ty::U32 {
+                return Err("spawn call must return u32".into());
+            }
+            local_index += 1;
+        } else if let Statement::Join { name, mutable, .. } = statement {
+            body_env.insert(name.clone(), Ty::U32);
+            if *mutable {
+                mutable_locals.insert(name.clone());
+            }
+        } else if let Statement::Alloc { length, .. } = statement {
+            let mut local_env = body_env.clone();
+            for (alias, (_, len)) in &ownership.let_arrays[local_index] {
+                local_env.insert(alias.clone(), Ty::Array(*len));
+            }
+            if type_of(length, &local_env, &signatures)? != Ty::U32 {
                 return Err("allocation length must be u32".into());
             }
             local_index += 1;
@@ -443,7 +531,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
             }
-            if type_of(value, &local_env, &functions)? != *ty {
+            if type_of(value, &local_env, &signatures)? != *ty {
                 return Err(format!("local {name} has an incompatible initializer"));
             }
             body_env.insert(name.clone(), ty.clone());
@@ -459,7 +547,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             for (alias, (_, len)) in &ownership.let_arrays[local_index] {
                 local_env.insert(alias.clone(), Ty::Array(*len));
             }
-            if Some(&type_of(value, &local_env, &functions)?) != body_env.get(name) {
+            if Some(&type_of(value, &local_env, &signatures)?) != body_env.get(name) {
                 return Err(format!("assignment to {name} has an incompatible type"));
             }
             local_index += 1;
@@ -471,8 +559,8 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if !matches!(local_env.get(name), Some(Ty::Array(_))) {
                 return Err(format!("{name} is not an array"));
             }
-            if type_of(index, &local_env, &functions)? != Ty::U32
-                || type_of(value, &local_env, &functions)? != Ty::U32
+            if type_of(index, &local_env, &signatures)? != Ty::U32
+                || type_of(value, &local_env, &signatures)? != Ty::U32
             {
                 return Err("array index and value must be u32".into());
             }
@@ -483,14 +571,15 @@ pub fn parse(s: &str) -> Result<Program, String> {
         body_env.insert(name.clone(), Ty::Array(*len));
     }
     crate::ownership::check_uses(&body, &ownership)?;
-    if type_of(&body, &body_env, &functions)? != Ty::U32 {
+    if type_of(&body, &body_env, &signatures)? != Ty::U32 {
         return Err("return expression must be u32".into());
     }
     env.insert("result".into(), Ty::U32);
-    if type_of(&post, &env, &functions)? != Ty::Bool {
+    if type_of(&post, &env, &signatures)? != Ty::Bool {
         return Err("ensures must be boolean".into());
     }
     Ok(Program {
+        externs,
         functions,
         params,
         pre,
@@ -517,7 +606,7 @@ fn reserved(name: &str) -> bool {
         || [
             "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
             "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final", "heap", "raw",
-            "alloc", "free",
+            "alloc", "free", "extern", "spawn", "join",
         ]
         .contains(&name)
 }

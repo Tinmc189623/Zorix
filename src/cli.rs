@@ -6,6 +6,8 @@ pub struct Options {
     pub verifier: Option<String>,
     pub experimental: bool,
     pub program_args: Vec<String>,
+    pub link_libs: Vec<String>,
+    pub link_search: Vec<String>,
 }
 
 pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
@@ -29,6 +31,39 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
             }
             options.experimental = true;
             i += 1;
+            continue;
+        }
+        if name == "--link-lib" || name == "--link-search" {
+            if !["build", "run"].contains(&action) {
+                return Err(format!("{name} is only supported by build and run"));
+            }
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--") && !v.is_empty())
+                .ok_or_else(|| format!("missing {name} value"))?;
+            if name == "--link-lib" {
+                let lib = value
+                    .strip_prefix("static=")
+                    .or_else(|| value.strip_prefix("dylib="))
+                    .unwrap_or(value);
+                if lib.is_empty()
+                    || !lib
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err("invalid library name".into());
+                }
+                options.link_libs.push(value.clone());
+                if options.link_libs.len() > 32 {
+                    return Err("at most 32 link libraries are supported".into());
+                }
+            } else {
+                options.link_search.push(value.clone());
+                if options.link_search.len() > 32 {
+                    return Err("at most 32 link search paths are supported".into());
+                }
+            }
+            i += 2;
             continue;
         }
         let target = match name {

@@ -34,7 +34,21 @@ pub struct Function {
     pub body: Expr,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct ExternalFunction {
+    pub name: String,
+    pub params: Vec<Param>,
+}
+#[derive(Clone, Debug, Serialize)]
 pub enum Statement {
+    Spawn {
+        name: String,
+        call: Expr,
+    },
+    Join {
+        name: String,
+        thread: String,
+        mutable: bool,
+    },
     Alloc {
         name: String,
         length: Expr,
@@ -83,6 +97,7 @@ pub enum Statement {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
+    pub externs: Vec<ExternalFunction>,
     pub functions: Vec<Function>,
     pub params: Vec<Param>,
     pub pre: Expr,

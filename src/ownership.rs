@@ -29,6 +29,7 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
     let mut bindings = HashMap::new();
     let mut let_arrays = Vec::new();
     let mut freed_owners = HashMap::new();
+    let mut threads = HashSet::new();
     let mut names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
     for param in params {
         if let Ty::Array(length) = param.ty {
@@ -49,6 +50,27 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
     }
     for statement in statements {
         match statement {
+            Statement::Spawn { name, call } => {
+                if !names.insert(name.clone()) {
+                    return Err(format!("ownership: duplicate binding {name}"));
+                }
+                check_bindings_uses(call, &bindings)?;
+                let_arrays.push(live_arrays(&bindings));
+                threads.insert(name.clone());
+                if threads.len() > 32 {
+                    return Err("ownership: at most 32 concurrent threads are supported".into());
+                }
+            }
+            Statement::Join { name, thread, .. } => {
+                if !names.insert(name.clone()) {
+                    return Err(format!("ownership: duplicate binding {name}"));
+                }
+                if !threads.remove(thread) {
+                    return Err(format!(
+                        "ownership: unknown or already joined thread {thread}"
+                    ));
+                }
+            }
             Statement::Alloc { name, length } => {
                 if !names.insert(name.clone()) {
                     return Err(format!("ownership: duplicate binding {name}"));
@@ -231,6 +253,8 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                         );
                     }
                     Statement::End { .. }
+                    | Statement::Spawn { .. }
+                    | Statement::Join { .. }
                     | Statement::Alloc { .. }
                     | Statement::Free { .. }
                     | Statement::Let { .. }
@@ -269,6 +293,9 @@ pub fn analyze(params: &[Param], statements: &[Statement]) -> Result<Ownership, 
                 }
             }
         }
+    }
+    if !threads.is_empty() {
+        return Err("ownership: every spawned thread must be joined".into());
     }
     let live_arrays = live_arrays(&bindings);
     let final_owners = bindings

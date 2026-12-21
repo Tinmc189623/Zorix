@@ -19,7 +19,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if args.len() == 2 && ["--help", "-h"].contains(&args[1].as_str()) {
-        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [-- program arguments]");
+        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [--link-search path] [--link-lib library] [-- program arguments]");
         return Ok(());
     }
     if args.len() < 3 {
@@ -29,6 +29,11 @@ fn run() -> Result<(), String> {
     let options = cli::parse(action, &args[3..])?;
     let source = fs::read_to_string(&args[2]).map_err(|e| format!("cannot read source: {e}"))?;
     let program = parse(&source)?;
+    if (!options.link_libs.is_empty() || !options.link_search.is_empty())
+        && (!options.experimental || program.externs.is_empty())
+    {
+        return Err("link options require external declarations and --experimental".into());
+    }
     let digest = contract::fingerprint(&program)?;
     let source_digest = format!("{:x}", Sha256::digest(source.as_bytes()));
     let baseline = options
@@ -83,6 +88,8 @@ fn run() -> Result<(), String> {
                     Path::new(&args[2]),
                     Path::new(&baseline),
                     Path::new(output),
+                    &options.link_libs,
+                    &options.link_search,
                 )?;
             } else if action == "run" {
                 let output = compiler::run(
@@ -91,6 +98,8 @@ fn run() -> Result<(), String> {
                     Path::new(&args[2]),
                     Path::new(&baseline),
                     &options.program_args,
+                    &options.link_libs,
+                    &options.link_search,
                 )?;
                 let success = output.status.success();
                 execution = Some(
@@ -112,9 +121,13 @@ fn run() -> Result<(), String> {
                 } else {
                     "experimental_unverified"
                 },
-                "result applies to source-level contract only",
+                if verified {
+                    "result applies to source-level contract only"
+                } else {
+                    "execution is unverified"
+                },
                 None,
-                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v6", "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v7", "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

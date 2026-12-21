@@ -5,7 +5,21 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
 
 pub fn fingerprint(p: &Program) -> Result<String, String> {
-    let bytes = if p.functions.is_empty() {
+    let bytes = if !p.externs.is_empty() {
+        let contracts: Vec<_> = p
+            .functions
+            .iter()
+            .map(|f| (&f.name, &f.params, &f.pre, &f.post))
+            .collect();
+        serde_json::to_vec(&(
+            "zorix.contracts.v3",
+            &p.params,
+            &p.pre,
+            &p.post,
+            contracts,
+            &p.externs,
+        ))
+    } else if p.functions.is_empty() {
         serde_json::to_vec(&(&p.params, &p.pre, &p.post))
     } else {
         let contracts: Vec<_> = p
