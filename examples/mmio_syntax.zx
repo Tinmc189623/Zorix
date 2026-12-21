@@ -1,0 +1,11 @@
+intrinsic fn mmio_read32(low: u32, high: u32) -> u32;
+intrinsic fn mmio_write32(low: u32, high: u32, value: u32) -> u32;
+
+fn main() -> u32
+requires { true }
+ensures { result == 0 }
+{
+    // These calls are unreachable; this example never accesses a device.
+    let ignored: u32 = if false { mmio_write32(4, 0, 1) } else { 0 };
+    return if false { mmio_read32(4, 0) } else { ignored };
+}

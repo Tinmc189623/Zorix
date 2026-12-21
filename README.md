@@ -4,6 +4,8 @@
 
 [项目网站](https://tinmc189623.github.io/Zorix/) · [入门教程](docs/TUTORIAL.md) · [语言指南](docs/LANGUAGE.md) · [路线图](docs/ROADMAP.md)
 
+[裸机对象与中断回调](docs/BARE_METAL.md) · [硬件原语](docs/HARDWARE.md)
+
 [![CI](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml/badge.svg)](https://github.com/Tinmc189623/Zorix/actions/workflows/ci.yml) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE) [![Status: prototype](https://img.shields.io/badge/status-research%20prototype-orange)](docs/ROADMAP.md)
 
 > **研究原型，不适用于生产。** 当前支持单个入口函数、受限纯辅助函数、`u32`、定长数组和受限数组借用；验证结果依赖所选验证后端和受信任的工具链，不证明编译器或机器码正确。

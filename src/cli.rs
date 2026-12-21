@@ -3,6 +3,8 @@
 pub struct Options {
     pub baseline: Option<String>,
     pub output: Option<String>,
+    pub target: Option<String>,
+    pub entry: Option<String>,
     pub verifier: Option<String>,
     pub experimental: bool,
     pub allow_privileged: bool,
@@ -78,6 +80,8 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
         let target = match name {
             "--baseline" => &mut options.baseline,
             "--output" if action == "build" => &mut options.output,
+            "--target" if action == "build" => &mut options.target,
+            "--entry" if action == "build" => &mut options.entry,
             "--verifier" if ["check", "build", "run"].contains(&action) => &mut options.verifier,
             _ => return Err(format!("unknown or unsupported option: {name}")),
         };
@@ -93,6 +97,19 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     }
     if action == "build" && options.output.is_none() {
         return Err("build requires --output".into());
+    }
+    if let Some(target) = options.target.as_deref() {
+        if !["host", "x86_64-unknown-none"].contains(&target) {
+            return Err(format!("unsupported target: {target}"));
+        }
+    }
+    if let Some(entry) = options.entry.as_deref() {
+        if !["function", "interrupt-callback"].contains(&entry) {
+            return Err(format!("unsupported entry: {entry}"));
+        }
+        if options.target.as_deref() != Some("x86_64-unknown-none") {
+            return Err("--entry requires target x86_64-unknown-none".into());
+        }
     }
     if let Some(backend) = options.verifier.as_deref() {
         if !["z3", "native"].contains(&backend) {

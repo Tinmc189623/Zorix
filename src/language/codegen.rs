@@ -68,55 +68,7 @@ fn rust_expr_with_raw(e: &Expr, raw: &std::collections::HashSet<String>) -> Stri
 }
 pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
     let mut out = String::new();
-    if !p.intrinsics.is_empty() {
-        if verified {
-            return Err("privileged intrinsics cannot be emitted as verified".into());
-        }
-        out.push_str("#[cfg(not(target_arch = \"x86_64\"))] compile_error!(\"privileged intrinsics require x86_64\");\n");
-        for intrinsic in &p.intrinsics {
-            let code = match intrinsic.name.as_str() {
-                "io_read8" => {
-                    r#"fn z_fn_io_read8(port: u32) -> u32 {
-                    let port = u16::try_from(port).expect("I/O port exceeds u16");
-                    let value: u8;
-                    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nostack, preserves_flags)); }
-                    u32::from(value)
-                }
-"#
-                }
-                "io_write8" => {
-                    r#"fn z_fn_io_write8(port: u32, value: u32) -> u32 {
-                    let port = u16::try_from(port).expect("I/O port exceeds u16");
-                    let value = u8::try_from(value).expect("I/O value exceeds u8");
-                    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nostack, preserves_flags)); }
-                    0
-                }
-"#
-                }
-                "irq_save_disable" => {
-                    r#"fn z_fn_irq_save_disable() -> u32 {
-                    let flags: u64;
-                    unsafe { core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags); }
-                    ((flags >> 9) & 1) as u32
-                }
-"#
-                }
-                "irq_restore" => {
-                    r#"fn z_fn_irq_restore(state: u32) -> u32 {
-                    assert!(state <= 1, "interrupt state must be 0 or 1");
-                    unsafe {
-                        if state == 1 { core::arch::asm!("sti", options(nostack)); }
-                        else { core::arch::asm!("cli", options(nostack)); }
-                    }
-                    0
-                }
-"#
-                }
-                _ => return Err("unsupported privileged intrinsic".into()),
-            };
-            out.push_str(code);
-        }
-    }
+    out.push_str(&super::hardware::emit(p, false, verified)?);
     for f in &p.externs {
         let params = f
             .params

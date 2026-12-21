@@ -224,7 +224,8 @@ pub fn parse(s: &str) -> Result<Program, String> {
         if privileged {
             let arity = match name.as_str() {
                 "io_read8" | "irq_restore" => 1,
-                "io_write8" => 2,
+                "io_write8" | "mmio_read32" => 2,
+                "mmio_write32" => 3,
                 "irq_save_disable" => 0,
                 _ => return Err(format!("unsupported intrinsic {name}")),
             };

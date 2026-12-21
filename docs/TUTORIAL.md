@@ -146,7 +146,7 @@ cargo run --locked -- run examples/functions.zx -- 5
 
 ## 10. x86-64 硬件原语
 
-受限的端口 I/O 和中断标志控制需要 `intrinsic` 声明，以及 `--experimental --allow-privileged`。这些标志不授予操作系统权限，错误操作可能造成设备或系统故障；当前没有裸机目标或中断处理程序。请先阅读 [硬件指南](HARDWARE.md)，其中的示例不会执行特权指令。
+受限的端口 I/O、中断标志控制和 MMIO 需要 `intrinsic` 声明，以及 `--experimental --allow-privileged`。这些标志不授予操作系统权限，错误操作可能造成设备或系统故障；当前可生成无标准库对象，但没有完整裸机运行时或中断处理程序。请先阅读 [硬件指南](HARDWARE.md)，其中的示例不会执行特权指令；对象生成与普通中断回调见 [裸机对象指南](BARE_METAL.md)。
 
 ## 11. 看懂错误并修复
 

@@ -9,6 +9,13 @@ use std::{
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+pub struct BuildOptions<'a> {
+    pub target: &'a str,
+    pub entry: &'a str,
+    pub link_libs: &'a [String],
+    pub link_search: &'a [String],
+}
+
 struct WorkDir(PathBuf);
 
 impl WorkDir {
@@ -72,8 +79,7 @@ pub fn build(
     source: &Path,
     baseline: &Path,
     output: &Path,
-    link_libs: &[String],
-    link_search: &[String],
+    options: &BuildOptions<'_>,
 ) -> Result<(), String> {
     if fs::symlink_metadata(output).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("output must not be a symbolic link".into());
@@ -91,16 +97,38 @@ pub fn build(
         .ok_or("output has no parent directory")?;
     let work = WorkDir::create(parent)?;
     let generated_path = work.0.join("generated.rs");
-    fs::write(&generated_path, language::emit_rust(program, verified)?)
+    let generated = if options.target == "x86_64-unknown-none" {
+        language::emit_bare(program, verified, options.entry)?
+    } else {
+        language::emit_rust(program, verified)?
+    };
+    fs::write(&generated_path, generated)
         .map_err(|e| format!("cannot write generated Rust: {e}"))?;
     let executable = work.executable();
     let rustc = std::env::var_os("ZORIX_RUSTC").unwrap_or_else(|| "rustc".into());
     let mut command = Command::new(rustc);
     command.args(["--crate-name", "zorix_generated", "--edition", "2021"]);
-    for path in link_search {
+    if options.target == "x86_64-unknown-none" {
+        command.args([
+            "--target",
+            options.target,
+            "--crate-type",
+            "lib",
+            "--emit=obj",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "relocation-model=pic",
+            "-C",
+            "no-redzone=yes",
+        ]);
+    }
+    for path in options.link_search {
         command.arg("-L").arg(format!("native={path}"));
     }
-    for lib in link_libs {
+    for lib in options.link_libs {
         command.arg("-l").arg(lib);
     }
     let result = command
@@ -136,8 +164,12 @@ pub fn run(
         source,
         baseline,
         &executable,
-        link_libs,
-        link_search,
+        &BuildOptions {
+            target: "host",
+            entry: "function",
+            link_libs,
+            link_search,
+        },
     )?;
     Command::new(&executable)
         .args(args)

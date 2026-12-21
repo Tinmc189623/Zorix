@@ -1,0 +1,6 @@
+fn main(vector: u32) -> u32
+requires { true }
+ensures { result == vector }
+{
+    return vector;
+}
