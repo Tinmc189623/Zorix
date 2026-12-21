@@ -264,6 +264,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
+                "heap", "raw",
             ]
             .contains(&name.as_str())
                 || name.starts_with("__")
@@ -341,6 +342,7 @@ pub fn parse(s: &str) -> Result<Program, String> {
             if [
                 "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures",
                 "return", "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
+                "heap", "raw",
             ]
             .contains(&to.as_str())
                 || to.starts_with("__")
@@ -374,9 +376,11 @@ pub fn parse(s: &str) -> Result<Program, String> {
             p.need(";")?;
             statements.push(match op.as_str() {
                 "move" => Statement::Move { from, to },
+                "heap" => Statement::Heap { from, to },
+                "raw" => Statement::Raw { from, to },
                 "borrow" if exclusive => Statement::BorrowMut { from, to },
                 "borrow" => Statement::Borrow { from, to },
-                _ => return Err(format!("expected move or borrow, got {op}")),
+                _ => return Err(format!("expected move, heap, raw or borrow, got {op}")),
             });
         } else {
             statements.push(p.assignment()?);
@@ -487,7 +491,7 @@ fn reserved(name: &str) -> bool {
     name.starts_with("__")
         || [
             "result", "true", "false", "if", "else", "fn", "main", "requires", "ensures", "return",
-            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final",
+            "u32", "bool", "let", "move", "borrow", "end", "mut", "repeat", "final", "heap", "raw",
         ]
         .contains(&name)
 }
