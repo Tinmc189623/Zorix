@@ -19,7 +19,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if args.len() == 2 && ["--help", "-h"].contains(&args[1].as_str()) {
-        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--target host|x86_64-unknown-none] [--entry function|interrupt-callback] [--verifier z3|native] [--experimental] [--allow-privileged] [--link-search path] [--link-lib library] [-- program arguments]");
+        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--target host|x86_64-unknown-none] [--entry function|interrupt-callback] [--export-symbol name] [--verifier z3|native] [--experimental] [--allow-privileged] [--link-search path] [--link-lib library] [-- program arguments]");
         return Ok(());
     }
     if args.len() < 3 {
@@ -111,6 +111,7 @@ fn run() -> Result<(), String> {
                     &compiler::BuildOptions {
                         target,
                         entry,
+                        export_symbol: options.export_symbol.as_deref(),
                         link_libs: &options.link_libs,
                         link_search: &options.link_search,
                     },
@@ -151,7 +152,7 @@ fn run() -> Result<(), String> {
                     "execution is unverified"
                 },
                 None,
-                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v9", "target":target, "artifact":if action == "build" && target != "host" {"relocatable_object"} else if action == "build" {"executable"} else {"none"}, "artifact_entry":if action == "build" && target != "host" { if entry == "interrupt-callback" {"zorix_interrupt_dispatch"} else {"zorix_entry"} } else {"none"}, "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "privileged_intrinsics":if program.intrinsics.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v9", "target":target, "artifact":if action == "build" && target != "host" {"relocatable_object"} else if action == "build" {"executable"} else {"none"}, "artifact_entry":if action == "build" && target != "host" { options.export_symbol.as_deref().unwrap_or(if entry == "interrupt-callback" {"zorix_interrupt_dispatch"} else {"zorix_entry"}) } else {"none"}, "artifact_status_symbol":if action == "build" && target != "host" { options.export_symbol.as_deref().map(|symbol| format!("ZORIX_VERIFICATION_STATUS_{symbol}")).unwrap_or_else(|| "ZORIX_VERIFICATION_STATUS".into()) } else {"none".into()}, "ownership_checked":true, "ownership_model":"affine-array-heap-raw-v5", "foreign_functions":if program.externs.is_empty() {"none"} else {"unverified"}, "privileged_intrinsics":if program.intrinsics.is_empty() {"none"} else {"unverified"}, "thread_execution":if program.statements.iter().any(|s| matches!(s, language::Statement::Spawn { .. })) {"unverified"} else {"none"}, "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

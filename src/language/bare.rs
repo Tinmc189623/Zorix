@@ -43,32 +43,55 @@ fn expr(e: &Expr) -> Result<String, String> {
     })
 }
 
-pub fn emit_bare(p: &Program, verified: bool, entry: &str) -> Result<String, String> {
-    if p.externs.iter().any(|f| {
-        [
-            "zorix_entry",
-            "zorix_interrupt_dispatch",
-            "ZORIX_VERIFICATION_STATUS",
-        ]
-        .contains(&f.name.as_str())
-    }) {
-        return Err("external symbol conflicts with a bare target export".into());
-    }
+pub fn valid_export_symbol(symbol: &str) -> bool {
+    symbol.len() <= 96
+        && !symbol.starts_with("__")
+        && !symbol.starts_with("ZORIX_VERIFICATION_STATUS")
+        && symbol
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && symbol
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub fn emit_bare(
+    p: &Program,
+    verified: bool,
+    entry: &str,
+    export: Option<&str>,
+) -> Result<String, String> {
     if p.params.iter().any(|param| param.ty != Ty::U32) {
         return Err("bare target supports only u32 parameters".into());
     }
     if entry == "interrupt-callback" && p.params.len() != 1 {
         return Err("interrupt callback requires exactly one u32 vector parameter".into());
     }
-    let symbol = if entry == "interrupt-callback" {
+    let default_symbol = if entry == "interrupt-callback" {
         "zorix_interrupt_dispatch"
     } else {
         "zorix_entry"
     };
+    if export.is_some_and(|name| !valid_export_symbol(name)) {
+        return Err("invalid bare export symbol".into());
+    }
+    let symbol = export.unwrap_or(default_symbol);
+    let status_symbol = if export.is_some() {
+        format!("ZORIX_VERIFICATION_STATUS_{symbol}")
+    } else {
+        "ZORIX_VERIFICATION_STATUS".into()
+    };
+    if p.externs
+        .iter()
+        .any(|f| f.name == symbol || f.name == status_symbol)
+    {
+        return Err("external symbol conflicts with a bare target export".into());
+    }
     let mut out = String::from("#![no_std]\n#[inline(never)] fn __zorix_trap() -> ! { unsafe { core::arch::asm!(\"ud2\", options(noreturn, nostack)); } }\n");
     out.push_str(&super::hardware::emit(p, true, verified)?);
     out.push_str(&format!(
-        "#[no_mangle] pub static ZORIX_VERIFICATION_STATUS: u8 = {};\n",
+        "#[export_name = {status_symbol:?}] pub static __ZORIX_STATUS: u8 = {};\n",
         u8::from(verified)
     ));
     for f in &p.externs {
@@ -101,7 +124,7 @@ pub fn emit_bare(p: &Program, verified: bool, entry: &str) -> Result<String, Str
         .map(|param| format!("v_{}: u32", param.name))
         .collect::<Vec<_>>()
         .join(", ");
-    out.push_str(&format!("#[no_mangle] pub extern \"sysv64\" fn {symbol}({params}) -> u32 {{\n if !({}) {{ __zorix_trap(); }}\n", expr(&p.pre)?));
+    out.push_str(&format!("#[export_name = {symbol:?}] pub extern \"sysv64\" fn __zorix_export({params}) -> u32 {{\n if !({}) {{ __zorix_trap(); }}\n", expr(&p.pre)?));
     for statement in &p.statements {
         match statement {
             Statement::Let {

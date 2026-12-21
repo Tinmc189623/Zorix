@@ -5,6 +5,7 @@ pub struct Options {
     pub output: Option<String>,
     pub target: Option<String>,
     pub entry: Option<String>,
+    pub export_symbol: Option<String>,
     pub verifier: Option<String>,
     pub experimental: bool,
     pub allow_privileged: bool,
@@ -82,6 +83,7 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
             "--output" if action == "build" => &mut options.output,
             "--target" if action == "build" => &mut options.target,
             "--entry" if action == "build" => &mut options.entry,
+            "--export-symbol" if action == "build" => &mut options.export_symbol,
             "--verifier" if ["check", "build", "run"].contains(&action) => &mut options.verifier,
             _ => return Err(format!("unknown or unsupported option: {name}")),
         };
@@ -109,6 +111,14 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
         }
         if options.target.as_deref() != Some("x86_64-unknown-none") {
             return Err("--entry requires target x86_64-unknown-none".into());
+        }
+    }
+    if let Some(symbol) = options.export_symbol.as_deref() {
+        if options.target.as_deref() != Some("x86_64-unknown-none") {
+            return Err("--export-symbol requires target x86_64-unknown-none".into());
+        }
+        if !crate::language::valid_export_symbol(symbol) {
+            return Err("invalid bare export symbol".into());
         }
     }
     if let Some(backend) = options.verifier.as_deref() {
