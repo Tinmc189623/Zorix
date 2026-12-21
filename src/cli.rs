@@ -5,6 +5,7 @@ pub struct Options {
     pub output: Option<String>,
     pub verifier: Option<String>,
     pub experimental: bool,
+    pub allow_privileged: bool,
     pub program_args: Vec<String>,
     pub link_libs: Vec<String>,
     pub link_search: Vec<String>,
@@ -30,6 +31,14 @@ pub fn parse(action: &str, args: &[String]) -> Result<Options, String> {
                 return Err("invalid or duplicate --experimental".into());
             }
             options.experimental = true;
+            i += 1;
+            continue;
+        }
+        if name == "--allow-privileged" {
+            if !["build", "run"].contains(&action) || options.allow_privileged {
+                return Err("invalid or duplicate --allow-privileged".into());
+            }
+            options.allow_privileged = true;
             i += 1;
             continue;
         }

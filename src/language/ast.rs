@@ -98,6 +98,7 @@ pub enum Statement {
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
     pub externs: Vec<ExternalFunction>,
+    pub intrinsics: Vec<ExternalFunction>,
     pub functions: Vec<Function>,
     pub params: Vec<Param>,
     pub pre: Expr,
