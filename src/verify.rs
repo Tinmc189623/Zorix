@@ -233,6 +233,15 @@ impl Solver for Z3Solver {
     }
 }
 pub fn check(p: &Program, backend: &str) -> Result<Outcome, String> {
+    if !p.externs.is_empty() {
+        return Err("external functions are not verified; use explicit experimental mode".into());
+    }
+    if p.statements
+        .iter()
+        .any(|s| matches!(s, Statement::Spawn { .. } | Statement::Join { .. }))
+    {
+        return Err("thread execution is not verified; use explicit experimental mode".into());
+    }
     match backend {
         "z3" => check_with(p, &Z3Solver),
         "native" => native::check(p),
@@ -268,6 +277,7 @@ fn check_with(p: &Program, solver: &dyn Solver) -> Result<Outcome, String> {
             continue;
         }
         let helper = Program {
+            externs: vec![],
             functions: p.functions[..i].to_vec(),
             params: f.params.clone(),
             pre: f.pre.clone(),

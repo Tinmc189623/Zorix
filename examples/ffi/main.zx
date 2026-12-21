@@ -1,0 +1,8 @@
+extern fn zorix_c_add(a: u32, b: u32) -> u32;
+
+fn main() -> u32
+requires { true }
+ensures { result == 7 }
+{
+    return zorix_c_add(3, 4);
+}

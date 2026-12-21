@@ -55,6 +55,268 @@ fn solver_available() -> bool {
 const GOOD: &str = "fn main(i: u32, a: [u32; 3]) -> u32 requires { i < 3 } ensures { result == a[i] } { return a[i]; }";
 
 #[test]
+fn ffi_links_and_executes_a_real_c_abi_library_only_in_experimental_mode() {
+    let c = Case::new("extern fn zorix_ffi_add(a: u32, b: u32) -> u32; fn main() -> u32 requires { true } ensures { result == 7 } { return zorix_ffi_add(3, 4); }");
+    c.accept();
+    for backend in ["z3", "native"] {
+        let (ok, out) = c.run(&[
+            "build",
+            "main.zx",
+            "--verifier",
+            backend,
+            "--output",
+            "program.exe",
+        ]);
+        assert!(
+            !ok && out.contains("external functions are not verified"),
+            "{out}"
+        );
+        assert!(!c.dir.join("program.exe").exists());
+    }
+    fs::write(
+        c.dir.join("foreign.rs"),
+        "#[no_mangle] pub extern \"C\" fn zorix_ffi_add(a: u32, b: u32) -> u32 { a + b }",
+    )
+    .unwrap();
+    let library = if cfg!(windows) {
+        "zorixffi.lib"
+    } else {
+        "libzorixffi.a"
+    };
+    let result = Command::new("rustc")
+        .current_dir(&c.dir)
+        .args([
+            "--crate-name",
+            "zorixffi",
+            "--crate-type",
+            "staticlib",
+            "foreign.rs",
+            "-o",
+            library,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (ok, out) = c.run(&[
+        "run",
+        "main.zx",
+        "--experimental",
+        "--link-search",
+        ".",
+        "--link-lib",
+        "static=zorixffi",
+    ]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "experimental_unverified");
+    assert_eq!(report["details"]["execution"]["stdout"], "7\n");
+    assert!(report["details"]["execution"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("UNVERIFIED"));
+}
+
+#[test]
+fn ffi_rejects_bad_declarations_arguments_and_link_options() {
+    for source in [
+        "extern fn f(a: bool) -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+        "extern fn f(a: u32, a: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+        "extern fn f(a: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return f(true); }",
+        "extern fn f(a: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return f(); }",
+        "extern fn f() -> u32; extern fn f() -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }",
+    ] {
+        let c = Case::new(source);
+        assert!(!c.run(&["ast", "main.zx"]).0, "{source}");
+    }
+    let c = Case::new(
+        "extern fn f() -> u32; fn main() -> u32 requires { true } ensures { true } { return f(); }",
+    );
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--link-lib",
+        "static=foo",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(
+        !ok && out.contains("require external declarations and --experimental"),
+        "{out}"
+    );
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--link-lib",
+        "-Clink-arg=bad",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(!ok && out.contains("invalid library name"), "{out}");
+}
+
+#[test]
+fn ffi_baseline_locks_external_declarations() {
+    let source = "extern fn f(a: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return 0; }";
+    let c = Case::new(source);
+    c.accept();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(
+        !ok && out.contains("external functions are not verified"),
+        "{out}"
+    );
+    fs::write(
+        c.dir.join("main.zx"),
+        source.replace("f(a: u32)", "f(a: u32, b: u32)"),
+    )
+    .unwrap();
+    let (ok, out) = c.run(&["check", "main.zx"]);
+    assert!(!ok && out.contains("contract differs"), "{out}");
+}
+
+#[test]
+fn ffi_link_failure_preserves_existing_output() {
+    let c = Case::new("extern fn zorix_missing_for_test(x: u32) -> u32; fn main() -> u32 requires { true } ensures { true } { return zorix_missing_for_test(1); }");
+    c.accept();
+    fs::write(c.dir.join("program.exe"), b"preserve output").unwrap();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(!ok && out.contains("rustc failed"), "{out}");
+    assert_eq!(
+        fs::read(c.dir.join("program.exe")).unwrap(),
+        b"preserve output"
+    );
+}
+
+#[test]
+fn threads_spawn_and_join_scalar_functions_in_experimental_mode() {
+    let c = Case::new("fn inc(x: u32) -> u32 requires { x < 100 } ensures { result == x + 1 } { return x + 1; } fn main(a: [u32; 2]) -> u32 requires { true } ensures { result == 11 } { let first = spawn inc(a[0]); let second = spawn inc(a[1]); let x: u32 = join first; let mut y: u32 = join second; y = y + 1; return x + y; }");
+    c.accept();
+    for backend in ["z3", "native"] {
+        let (ok, out) = c.run(&["check", "main.zx", "--verifier", backend]);
+        assert!(
+            !ok && out.contains("thread execution is not verified"),
+            "{out}"
+        );
+    }
+    let (ok, out) = c.run(&["run", "main.zx", "--experimental", "--", "3", "5"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "experimental_unverified");
+    assert_eq!(report["details"]["execution"]["stdout"], "11\n");
+    assert!(report["details"]["execution"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("UNVERIFIED"));
+}
+
+#[test]
+fn threads_reject_unjoined_duplicate_invalid_and_external_handles() {
+    let helper = "fn inc(x: u32) -> u32 requires { true } ensures { true } { return x; }";
+    for body in [
+        "let t = spawn inc(1); return 0;",
+        "let x: u32 = join t; return x;",
+        "let t = spawn inc(1); let x: u32 = join t; let y: u32 = join t; return x;",
+        "let t = spawn inc(true); let x: u32 = join t; return x;",
+        "let t = spawn inc(); let x: u32 = join t; return x;",
+        "let t = spawn 3; let x: u32 = join t; return x;",
+        "let t = spawn inc(1); let x: bool = join t; return 0;",
+    ] {
+        let c = Case::new(&format!(
+            "{helper} fn main() -> u32 requires {{ true }} ensures {{ true }} {{ {body} }}"
+        ));
+        assert!(!c.run(&["ast", "main.zx"]).0, "{body}");
+    }
+    let external = Case::new("extern fn f() -> u32; fn main() -> u32 requires { true } ensures { true } { let t = spawn f(); let x: u32 = join t; return x; }");
+    let (ok, out) = external.run(&["ast", "main.zx"]);
+    assert!(
+        !ok && out.contains("concurrency with external declarations"),
+        "{out}"
+    );
+}
+
+#[test]
+fn spawned_thread_failure_is_reported() {
+    let c = Case::new("fn guarded(x: u32) -> u32 requires { x < 5 } ensures { true } { return x; } fn main() -> u32 requires { true } ensures { true } { let t = spawn guarded(5); let x: u32 = join t; return x; }");
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx", "--experimental"]);
+    assert!(
+        !ok && out.contains("execution_failed") && out.contains("spawned thread panicked"),
+        "{out}"
+    );
+}
+
+#[test]
+fn thread_arguments_obey_ownership_and_thread_limit() {
+    let c = Case::new("fn id(x: u32) -> u32 requires { true } ensures { true } { return x; } fn main(a: [u32; 1]) -> u32 requires { true } ensures { true } { let b = borrow mut a; let t = spawn id(a[0]); let x: u32 = join t; end b; return x; }");
+    let (ok, out) = c.run(&["ast", "main.zx"]);
+    assert!(!ok && out.contains("ownership:"), "{out}");
+    let mut body = String::new();
+    for i in 0..33 {
+        body.push_str(&format!("let t{i} = spawn id(1); "));
+    }
+    for i in 0..33 {
+        body.push_str(&format!("let x{i}: u32 = join t{i}; "));
+    }
+    let c = Case::new(&format!("fn id(x: u32) -> u32 requires {{ true }} ensures {{ true }} {{ return x; }} fn main() -> u32 requires {{ true }} ensures {{ true }} {{ {body} return 0; }}"));
+    let (ok, out) = c.run(&["ast", "main.zx"]);
+    assert!(
+        !ok && out.contains("at most 32 concurrent threads"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ffi_links_a_c_static_library() {
+    let c = Case::new("extern fn zorix_c_add(a: u32, b: u32) -> u32; fn twice(x: u32) -> u32 requires { true } ensures { true } { return zorix_c_add(x, x); } fn main() -> u32 requires { true } ensures { result == 14 } { return twice(7); }");
+    c.accept();
+    fs::write(
+        c.dir.join("foreign.c"),
+        "#include <stdint.h>\nuint32_t zorix_c_add(uint32_t a, uint32_t b) { return a + b; }\n",
+    )
+    .unwrap();
+    for (tool, args) in [
+        ("cc", vec!["-c", "foreign.c", "-o", "foreign.o"]),
+        ("ar", vec!["crs", "libzorix_c.a", "foreign.o"]),
+    ] {
+        let output = Command::new(tool)
+            .current_dir(&c.dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let (ok, out) = c.run(&[
+        "run",
+        "main.zx",
+        "--experimental",
+        "--link-search",
+        ".",
+        "--link-lib",
+        "static=zorix_c",
+    ]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "experimental_unverified");
+    assert_eq!(report["details"]["foreign_functions"], "unverified");
+    assert_eq!(report["details"]["execution"]["stdout"], "14\n");
+}
+
+#[test]
 fn dynamic_allocation_pointer_write_and_free_are_verified_and_executed() {
     let c = Case::new("fn main(n: u32, i: u32) -> u32 requires { n <= 32 && i < n } ensures { result == 9 } { let h = alloc(n); let p = raw h; p[i] = 9; let x: u32 = p[i]; end p; free h; return x; }");
     c.accept();
@@ -175,7 +437,7 @@ fn heap_raw_pointer_is_verified_compiled_and_executed() {
     let (ok, out) = c.run(&["build", "main.zx", "--output", "program.exe"]);
     assert!(ok, "{out}");
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["details"]["semantics"], "zorix.subset.v6");
+    assert_eq!(report["details"]["semantics"], "zorix.subset.v7");
     assert_eq!(
         report["details"]["ownership_model"],
         "affine-array-heap-raw-v5"

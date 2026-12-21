@@ -1,0 +1,17 @@
+fn increment(x: u32) -> u32
+requires { x < 100 }
+ensures { result == x + 1 }
+{
+    return x + 1;
+}
+
+fn main() -> u32
+requires { true }
+ensures { result == 10 }
+{
+    let first = spawn increment(3);
+    let second = spawn increment(5);
+    let x: u32 = join first;
+    let y: u32 = join second;
+    return x + y;
+}
