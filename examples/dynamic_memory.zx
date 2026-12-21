@@ -1,0 +1,12 @@
+fn main(n: u32, index: u32) -> u32
+requires { n <= 32 && index < n }
+ensures { result == 9 }
+{
+    let buffer = alloc(n);
+    let pointer = raw buffer;
+    pointer[index] = 9;
+    let value: u32 = pointer[index];
+    end pointer;
+    free buffer;
+    return value;
+}
