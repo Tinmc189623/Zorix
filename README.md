@@ -27,6 +27,8 @@ ensures { result == data[index] }
 
 支持的语法、运算符优先级和错误语义见 [语言指南](docs/LANGUAGE.md)。
 
+编译器阶段、生成可执行文件和 `run` 命令见 [编译器指南](docs/COMPILER.md)。
+
 ![Zorix 演示：由实际命令输出生成的整理图](docs/assets/demo.svg)
 
 ## 安装与运行
@@ -60,6 +62,8 @@ cargo build --locked
 ```
 
 成功时，`check` 输出包含 `"status":"verified"` 的 JSON，程序输出 `9`。示例按顺序接收索引和三个数组元素。已提供示例契约基线；自行编写程序时，可用 `zorix baseline <文件>` 显式创建基线。更多参数和错误示例见 [示例项目](examples/first-project/README.md)。
+
+也可使用 `zorix run examples/closed.zx --verifier native` 验证、编译并运行示例，程序输出和退出码会包含在 JSON 中。
 
 对于无参数且无辅助函数的确定性程序，可以选用不调用 Z3 的受限自研验证器：`zorix check examples/closed.zx --verifier native`。源码编译依然需要 Rust 工具链；带参数或辅助函数的程序暂不受该后端支持。
 
