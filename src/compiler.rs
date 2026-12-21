@@ -12,6 +12,7 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 pub struct BuildOptions<'a> {
     pub target: &'a str,
     pub entry: &'a str,
+    pub export_symbol: Option<&'a str>,
     pub link_libs: &'a [String],
     pub link_search: &'a [String],
 }
@@ -98,7 +99,7 @@ pub fn build(
     let work = WorkDir::create(parent)?;
     let generated_path = work.0.join("generated.rs");
     let generated = if options.target == "x86_64-unknown-none" {
-        language::emit_bare(program, verified, options.entry)?
+        language::emit_bare(program, verified, options.entry, options.export_symbol)?
     } else {
         language::emit_rust(program, verified)?
     };
@@ -167,6 +168,7 @@ pub fn run(
         &BuildOptions {
             target: "host",
             entry: "function",
+            export_symbol: None,
             link_libs,
             link_search,
         },

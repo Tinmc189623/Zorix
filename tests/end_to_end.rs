@@ -83,6 +83,128 @@ fn bare_target_emits_verified_x86_64_relocatable_object() {
 }
 
 #[test]
+fn bare_custom_export_names_are_validated_and_reported() {
+    let c =
+        Case::new("fn main(x: u32) -> u32 requires { true } ensures { result == x } { return x; }");
+    c.accept();
+    for invalid in [
+        "9name",
+        "bad-name",
+        "__internal",
+        "ZORIX_VERIFICATION_STATUS",
+    ] {
+        let (ok, out) = c.run(&[
+            "build",
+            "main.zx",
+            "--target",
+            "x86_64-unknown-none",
+            "--export-symbol",
+            invalid,
+            "--output",
+            "bad.o",
+        ]);
+        assert!(!ok && out.contains("invalid bare export symbol"), "{out}");
+    }
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--export-symbol",
+        "valid",
+        "--output",
+        "bad.o",
+    ]);
+    assert!(!ok && out.contains("requires target"), "{out}");
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--export-symbol",
+        "fn",
+        "--output",
+        "keyword.o",
+    ]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["details"]["artifact_entry"], "fn");
+    assert_eq!(
+        report["details"]["artifact_status_symbol"],
+        "ZORIX_VERIFICATION_STATUS_fn"
+    );
+}
+
+#[test]
+fn bare_custom_export_rejects_foreign_symbol_collision() {
+    let c = Case::new("extern fn device_read(x: u32) -> u32; fn main(x: u32) -> u32 requires { true } ensures { true } { return device_read(x); }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--experimental",
+        "--target",
+        "x86_64-unknown-none",
+        "--export-symbol",
+        "device_read",
+        "--output",
+        "bad.o",
+    ]);
+    assert!(
+        !ok && out.contains("external symbol conflicts with a bare target export"),
+        "{out}"
+    );
+    assert!(!c.dir.join("bad.o").exists());
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn separately_named_bare_objects_link_and_keep_independent_status() {
+    let c =
+        Case::new("fn main(v: u32) -> u32 requires { true } ensures { result == v } { return v; }");
+    c.accept();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--target",
+        "x86_64-unknown-none",
+        "--entry",
+        "interrupt-callback",
+        "--output",
+        "irq.o",
+    ]);
+    assert!(ok, "{out}");
+    fs::write(c.dir.join("mmio.zx"), "intrinsic fn mmio_read32(lo: u32, hi: u32) -> u32; fn main(lo: u32, hi: u32) -> u32 requires { true } ensures { true } { return mmio_read32(lo, hi); }").unwrap();
+    assert!(c.run(&["baseline", "mmio.zx"]).0);
+    let (ok, out) = c.run(&[
+        "build",
+        "mmio.zx",
+        "--experimental",
+        "--allow-privileged",
+        "--target",
+        "x86_64-unknown-none",
+        "--export-symbol",
+        "zorix_mmio_probe",
+        "--output",
+        "mmio.o",
+    ]);
+    assert!(ok && out.contains("experimental_unverified"), "{out}");
+    fs::write(c.dir.join("caller.c"), "#include <stdint.h>\nextern uint32_t zorix_interrupt_dispatch(uint32_t);\nextern uint32_t zorix_mmio_probe(uint32_t,uint32_t);\nextern const uint8_t ZORIX_VERIFICATION_STATUS;\nextern const uint8_t ZORIX_VERIFICATION_STATUS_zorix_mmio_probe;\nint main(void) { uint32_t x=123; uintptr_t p=(uintptr_t)&x; return zorix_interrupt_dispatch(3)==3 && zorix_mmio_probe((uint32_t)p,(uint32_t)(p>>32))==123 && ZORIX_VERIFICATION_STATUS==1 && ZORIX_VERIFICATION_STATUS_zorix_mmio_probe==0 ? 0 : 1; }\n").unwrap();
+    let link = Command::new("cc")
+        .current_dir(&c.dir)
+        .args(["caller.c", "irq.o", "mmio.o", "-o", "caller"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert!(Command::new(c.dir.join("caller"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
 fn bare_target_rejects_unsupported_programs_and_preserves_output() {
     let c = Case::new(
         "fn main(a: [u32; 2]) -> u32 requires { true } ensures { true } { return a[0]; }",
