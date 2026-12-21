@@ -1,56 +1,39 @@
+mod cli;
+mod compiler;
+mod contract;
+mod diagnostics;
 mod language;
 mod ownership;
 mod verify;
 
-use language::{parse, Program};
+use diagnostics::report;
+use language::parse;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{
-    env, fs,
-    path::Path,
-    process::{Command, ExitCode},
-};
-
-fn fingerprint(p: &Program) -> Result<String, String> {
-    let bytes = if p.functions.is_empty() {
-        serde_json::to_vec(&(&p.params, &p.pre, &p.post))
-    } else {
-        let contracts: Vec<_> = p
-            .functions
-            .iter()
-            .map(|f| (&f.name, &f.params, &f.pre, &f.post))
-            .collect();
-        serde_json::to_vec(&("zorix.contracts.v2", &p.params, &p.pre, &p.post, contracts))
-    }
-    .map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
-fn report(status: &str, message: &str, p: Option<&Program>, extra: serde_json::Value) {
-    println!(
-        "{}",
-        json!({"schema":"zorix.diagnostic.v1", "status":status, "message":message,
-        "program":p, "details":extra})
-    );
-}
+use std::{env, fs, path::Path, process::ExitCode};
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 2 && args[1] == "--version" {
+        println!("zorix {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.len() == 2 && ["--help", "-h"].contains(&args[1].as_str()) {
+        println!("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [-- program arguments]");
+        return Ok(());
+    }
     if args.len() < 3 {
-        return Err("usage: zorix <ast|baseline|check|build> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental]".into());
+        return Err("usage: zorix <ast|baseline|check|build|run> <source.zx> [--baseline path] [--output path] [--verifier z3|native] [--experimental] [-- program arguments]".into());
     }
     let action = args[1].as_str();
+    let options = cli::parse(action, &args[3..])?;
     let source = fs::read_to_string(&args[2]).map_err(|e| format!("cannot read source: {e}"))?;
     let program = parse(&source)?;
-    let digest = fingerprint(&program)?;
+    let digest = contract::fingerprint(&program)?;
     let source_digest = format!("{:x}", Sha256::digest(source.as_bytes()));
-    let option = |name: &str| -> Option<String> {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let baseline = option("--baseline").unwrap_or_else(|| format!("{}.baseline.json", args[2]));
+    let baseline = options
+        .baseline
+        .unwrap_or_else(|| format!("{}.baseline.json", args[2]));
     match action {
         "ast" => {
             report(
@@ -62,19 +45,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "baseline" => {
-            if Path::new(&baseline).exists() {
-                return Err("baseline already exists; choose a new path to explicitly accept a changed contract".into());
-            }
-            let data = json!({"schema":"zorix.baseline.v1", "contract_sha256":digest});
-            let mut options = fs::OpenOptions::new();
-            use std::io::Write;
-            let mut file = options
-                .write(true)
-                .create_new(true)
-                .open(&baseline)
-                .map_err(|e| format!("cannot create baseline: {e}"))?;
-            file.write_all(data.to_string().as_bytes())
-                .map_err(|e| e.to_string())?;
+            contract::accept(Path::new(&baseline), &digest)?;
             report(
                 "accepted",
                 "contract baseline created",
@@ -83,24 +54,12 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        "check" | "build" => {
-            let experimental = args.iter().any(|a| a == "--experimental");
-            if args.iter().any(|a| a == "--verifier") && option("--verifier").is_none() {
-                return Err("missing --verifier value".into());
-            }
-            let backend = option("--verifier").unwrap_or_else(|| "z3".into());
-            if !["z3", "native"].contains(&backend.as_str()) {
-                return Err(format!("unknown or missing verifier: {backend}"));
-            }
+        "check" | "build" | "run" => {
+            let experimental = options.experimental;
+            let backend = options.verifier.as_deref().unwrap_or("z3");
             let verification = (|| -> Result<verify::Outcome, String> {
-                let data = fs::read_to_string(&baseline)
-                    .map_err(|e| format!("baseline unavailable: {e}"))?;
-                let v: serde_json::Value =
-                    serde_json::from_str(&data).map_err(|e| format!("invalid baseline: {e}"))?;
-                if v["schema"] != "zorix.baseline.v1" || v["contract_sha256"] != digest {
-                    return Err("contract differs from accepted baseline".into());
-                }
-                verify::check(&program, &backend)
+                contract::check(Path::new(&baseline), &digest)?;
+                verify::check(&program, backend)
             })();
             let (verified, detail) = match verification {
                 Ok(result) => (result.verified, json!(result)),
@@ -115,26 +74,36 @@ fn run() -> Result<(), String> {
                 );
                 return Err(String::new());
             }
+            let mut execution = None;
             if action == "build" {
-                let output = option("--output").ok_or("build requires --output")?;
-                let generated = language::emit_rust(&program, verified)?;
-                let tmp = format!("{output}.zorix-generated.rs");
-                fs::write(&tmp, generated)
-                    .map_err(|e| format!("cannot write generated Rust: {e}"))?;
-                let status = Command::new("rustc")
-                    .args([
-                        "--crate-name",
-                        "zorix_generated",
-                        "--edition",
-                        "2021",
-                        &tmp,
-                        "-o",
-                        &output,
-                    ])
-                    .status()
-                    .map_err(|e| format!("cannot run rustc: {e}"))?;
-                if !status.success() {
-                    return Err("rustc failed".into());
+                let output = options.output.as_deref().ok_or("build requires --output")?;
+                compiler::build(
+                    &program,
+                    verified,
+                    Path::new(&args[2]),
+                    Path::new(&baseline),
+                    Path::new(output),
+                )?;
+            } else if action == "run" {
+                let output = compiler::run(
+                    &program,
+                    verified,
+                    Path::new(&args[2]),
+                    Path::new(&baseline),
+                    &options.program_args,
+                )?;
+                let success = output.status.success();
+                execution = Some(
+                    json!({"exit_code":output.status.code(), "stdout":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr)}),
+                );
+                if !success {
+                    report(
+                        "execution_failed",
+                        "program exited unsuccessfully",
+                        None,
+                        json!({"verification":detail, "execution":execution}),
+                    );
+                    return Err(String::new());
                 }
             }
             report(
@@ -145,7 +114,7 @@ fn run() -> Result<(), String> {
                 },
                 "result applies to source-level contract only",
                 None,
-                json!({"verification":detail, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v4", "ownership_checked":true, "ownership_model":"affine-array-exclusive-v3", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
+                json!({"verification":detail, "execution":execution, "contract_digest":digest, "source_sha256":source_digest, "semantics":"zorix.subset.v4", "ownership_checked":true, "ownership_model":"affine-array-exclusive-v3", "trusted":["parser, type checker and ownership checker", if backend == "native" {"native evaluator"} else {"verification condition generator and SMT solver"}, "Rust compiler and platform"], "machine_code_verified":false}),
             );
             Ok(())
         }

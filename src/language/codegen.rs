@@ -1,0 +1,137 @@
+use super::ast::*;
+
+fn rust_expr(e: &Expr) -> String {
+    match e {
+        Expr::Num(n) => format!("{n}u32"),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Not(inner) => format!("(!{})", rust_expr(inner)),
+        Expr::Var(s) => format!("v_{s}"),
+        Expr::Index(s, i) => format!("v_{s}[({}) as usize]", rust_expr(i)),
+        Expr::FinalIndex(s, i) => format!("__zorix_final_{s}[({}) as usize]", rust_expr(i)),
+        Expr::Bin(op, a, b) => match op.as_str() {
+            "+" => format!(
+                "({}).checked_add({}).expect(\"u32 overflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "-" => format!(
+                "({}).checked_sub({}).expect(\"u32 underflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "*" => format!(
+                "({}).checked_mul({}).expect(\"u32 overflow\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "/" => format!(
+                "({}).checked_div({}).expect(\"division by zero\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            "%" => format!(
+                "({}).checked_rem({}).expect(\"remainder by zero\")",
+                rust_expr(a),
+                rust_expr(b)
+            ),
+            _ => format!("({} {} {})", rust_expr(a), op, rust_expr(b)),
+        },
+        Expr::If(c, a, b) => format!(
+            "(if {} {{ {} }} else {{ {} }})",
+            rust_expr(c),
+            rust_expr(a),
+            rust_expr(b)
+        ),
+        Expr::Call(name, args) => format!(
+            "z_fn_{name}({})",
+            args.iter().map(rust_expr).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+pub fn emit_rust(p: &Program, verified: bool) -> Result<String, String> {
+    let mut out = String::new();
+    for f in &p.functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| format!("v_{}: u32", p.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("fn z_fn_{}({params}) -> u32 {{\n assert!({}, \"precondition failed\");\n let v_result = {};\n assert!({}, \"postcondition failed\");\n v_result\n}}\n", f.name, rust_expr(&f.pre), rust_expr(&f.body), rust_expr(&f.post)));
+    }
+    out.push_str("fn main() {\n let mut __args = std::env::args().skip(1);\n");
+    if !verified {
+        out.push_str(" eprintln!(\"ZORIX EXPERIMENTAL: UNVERIFIED\");\n");
+    }
+    for param in &p.params {
+        match param.ty {
+        Ty::U32 => out.push_str(&format!(" let v_{}: u32 = __args.next().expect(\"missing input\").parse().expect(\"invalid u32\");\n",param.name)),
+        Ty::Array(n) => { out.push_str(&format!(" let mut v_{} = [0u32; {}];\n",param.name,n)); out.push_str(&format!(" for v in &mut v_{} {{ *v = __args.next().expect(\"missing array input\").parse().expect(\"invalid u32\"); }}\n",param.name)); }, Ty::Bool => return Err("bool parameters unsupported".into())
+    }
+    }
+    out.push_str(" if __args.next().is_some() { panic!(\"unexpected input\"); }\n");
+    out.push_str(&format!(
+        " assert!({}, \"precondition failed\");\n",
+        rust_expr(&p.pre)
+    ));
+    let ownership = crate::ownership::analyze(&p.params, &p.statements)?;
+    for param in &p.params {
+        if matches!(param.ty, Ty::Array(_)) {
+            out.push_str(&format!(
+                " let __zorix_input_{} = v_{};\n",
+                param.name, param.name
+            ));
+        }
+    }
+    for (statement_index, stmt) in p.statements.iter().enumerate() {
+        match stmt {
+            Statement::Move { from, to } => out.push_str(&format!(" let mut v_{to} = v_{from};\n")),
+            Statement::Borrow { from, to } => out.push_str(&format!(" let v_{to} = &v_{from};\n")),
+            Statement::BorrowMut { from, to } => {
+                out.push_str(&format!(" let v_{to} = &mut v_{from};\n"))
+            }
+            Statement::End { name } => out.push_str(&format!(" let _ = v_{name};\n")),
+            Statement::Let {
+                name,
+                ty,
+                value,
+                mutable,
+            } => {
+                let ty = match ty {
+                    Ty::U32 => "u32",
+                    Ty::Bool => "bool",
+                    Ty::Array(_) => return Err("array locals unsupported".into()),
+                };
+                let binding = if *mutable { "mut " } else { "" };
+                out.push_str(&format!(
+                    " let {binding}v_{name}: {ty} = {};\n",
+                    rust_expr(value)
+                ));
+            }
+            Statement::Assign { name, value } => {
+                out.push_str(&format!(" v_{name} = {};\n", rust_expr(value)))
+            }
+            Statement::Store { name, index, value } => {
+                out.push_str(&format!(" let __zorix_index_{statement_index} = {};\n let __zorix_value_{statement_index} = {};\n v_{name}[__zorix_index_{statement_index} as usize] = __zorix_value_{statement_index};\n", rust_expr(index), rust_expr(value)));
+            }
+        }
+    }
+    out.push_str(&format!(" let v_result = {};\n", rust_expr(&p.body)));
+    for param in &p.params {
+        if matches!(param.ty, Ty::Array(_)) {
+            let owner = ownership
+                .final_owners
+                .get(&param.name)
+                .ok_or("missing final array owner")?;
+            out.push_str(&format!(
+                " let __zorix_final_{} = v_{};\n let v_{} = __zorix_input_{};\n",
+                param.name, owner, param.name, param.name
+            ));
+        }
+    }
+    out.push_str(&format!(
+        " assert!({}, \"postcondition failed\");\n println!(\"{{}}\", v_result);\n}}\n",
+        rust_expr(&p.post)
+    ));
+    Ok(out)
+}
