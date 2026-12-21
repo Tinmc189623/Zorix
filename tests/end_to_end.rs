@@ -814,3 +814,187 @@ fn experiment_builds_but_marks_unverified() {
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("UNVERIFIED"));
 }
+
+#[test]
+fn run_builds_and_reports_program_execution_as_json() {
+    assert!(solver_available(), "Z3 required");
+    let c = Case::new(GOOD);
+    c.accept();
+    let (ok, out) = c.run(&["run", "main.zx", "--", "1", "7", "8", "9"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(report["status"], "verified");
+    assert_eq!(report["details"]["execution"]["stdout"], "8\n");
+    assert_eq!(report["details"]["execution"]["exit_code"], 0);
+
+    let (ok, out) = c.run(&["run", "main.zx", "--", "3", "7", "8", "9"]);
+    assert!(!ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(report["status"], "execution_failed");
+    assert!(report["details"]["execution"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("precondition failed"));
+}
+
+#[test]
+fn run_preserves_unverified_marker_and_rejects_missing_baseline() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    let (ok, out) = c.run(&["run", "main.zx", "--verifier", "native"]);
+    assert!(!ok && out.contains("baseline unavailable"), "{out}");
+    let (ok, out) = c.run(&["run", "main.zx", "--verifier", "native", "--experimental"]);
+    assert!(ok, "{out}");
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(report["status"], "experimental_unverified");
+    assert_eq!(report["details"]["execution"]["stdout"], "7\n");
+    assert!(report["details"]["execution"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("UNVERIFIED"));
+}
+
+#[test]
+fn build_refuses_to_overwrite_source_or_contract_and_cleans_failure() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    c.accept();
+    let source = fs::read(c.dir.join("main.zx")).unwrap();
+    let baseline = fs::read(c.dir.join("main.zx.baseline.json")).unwrap();
+    for path in ["main.zx", "main.zx.baseline.json"] {
+        let (ok, out) = c.run(&["build", "main.zx", "--verifier", "native", "--output", path]);
+        assert!(!ok && out.contains("must not overwrite"), "{out}");
+    }
+    assert_eq!(fs::read(c.dir.join("main.zx")).unwrap(), source);
+    assert_eq!(
+        fs::read(c.dir.join("main.zx.baseline.json")).unwrap(),
+        baseline
+    );
+
+    let output = c.dir.join("existing.exe");
+    fs::write(&output, b"preserve existing file").unwrap();
+    let result = Command::new(&c.exe)
+        .current_dir(&c.dir)
+        .env("ZORIX_RUSTC", c.dir.join("missing-rustc"))
+        .args([
+            "build",
+            "main.zx",
+            "--verifier",
+            "native",
+            "--output",
+            "existing.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("cannot run rustc"));
+    assert_eq!(fs::read(output).unwrap(), b"preserve existing file");
+    assert!(fs::read_dir(&c.dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".zorix-build-")));
+}
+
+#[test]
+fn build_replaces_existing_executable_only_after_success() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    c.accept();
+    fs::write(c.dir.join("program.exe"), b"old file").unwrap();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--output",
+        "program.exe",
+    ]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("program.exe")).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+    assert!(!c.dir.join("program.exe.zorix-generated.rs").exists());
+}
+
+#[test]
+fn command_line_help_and_version_are_available_without_source() {
+    let c = Case::new("");
+    let (ok, out) = c.run(&["--help"]);
+    assert!(
+        ok && out.contains("build|run") && out.contains("program arguments"),
+        "{out}"
+    );
+    let (ok, out) = c.run(&["--version"]);
+    assert!(
+        ok && out.trim() == format!("zorix {}", env!("CARGO_PKG_VERSION")),
+        "{out}"
+    );
+}
+
+#[test]
+fn command_line_rejects_missing_duplicate_and_inapplicable_options() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    c.accept();
+    for args in [
+        vec!["build", "main.zx", "--output", "--experimental"],
+        vec![
+            "check",
+            "main.zx",
+            "--verifier",
+            "native",
+            "--verifier",
+            "z3",
+        ],
+        vec!["run", "main.zx", "--output", "program.exe"],
+        vec!["check", "main.zx", "--", "7"],
+        vec!["check", "main.zx", "--verifer", "native"],
+    ] {
+        let (ok, out) = c.run(&args);
+        assert!(
+            !ok && out.contains("\"status\":\"error\""),
+            "{args:?}: {out}"
+        );
+    }
+}
+
+#[test]
+fn executable_build_supports_paths_with_spaces() {
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    c.accept();
+    fs::create_dir(c.dir.join("output directory")).unwrap();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--output",
+        "output directory/program file.exe",
+    ]);
+    assert!(ok, "{out}");
+    let output = Command::new(c.dir.join("output directory/program file.exe"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_does_not_follow_output_symlinks() {
+    use std::os::unix::fs::symlink;
+    let c = Case::new("fn main() -> u32 requires { true } ensures { result == 7 } { return 7; }");
+    c.accept();
+    fs::write(c.dir.join("unrelated"), b"keep this file").unwrap();
+    symlink("unrelated", c.dir.join("output-link")).unwrap();
+    let (ok, out) = c.run(&[
+        "build",
+        "main.zx",
+        "--verifier",
+        "native",
+        "--output",
+        "output-link",
+    ]);
+    assert!(!ok && out.contains("symbolic link"), "{out}");
+    assert_eq!(
+        fs::read(c.dir.join("unrelated")).unwrap(),
+        b"keep this file"
+    );
+}

@@ -4,8 +4,8 @@ Zorix is an experimental systems language for AI agents. Its Rust compiler and v
 
 ## Project map
 
-- `src/language.rs` parses, checks types, and generates Rust; `src/ownership.rs` checks the current restricted array ownership model.
-- `src/verify.rs` and `src/verify/native.rs` implement the Z3 and restricted native verification backends. `src/main.rs` owns the CLI, JSON results, and contract baselines.
+- `src/language/` contains the AST, lexer, parser, type checker, and Rust code generator; `src/ownership.rs` checks the current restricted array ownership model.
+- `src/verify.rs` and `src/verify/native.rs` implement the Z3 and restricted native verification backends. `src/compiler.rs` builds and runs executables; `src/contract.rs`, `src/diagnostics.rs`, `src/cli.rs`, and `src/main.rs` handle baselines, JSON results, and the CLI.
 - `tests/end_to_end.rs` exercises the CLI. `examples/` contains programs and their accepted contract baselines. `docs/` describes the language, ownership, architecture, and roadmap.
 - `site/` is the static English GitHub Pages site; `.github/workflows/pages.yml` publishes only that directory.
 
